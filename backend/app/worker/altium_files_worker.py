@@ -15,7 +15,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-SCHEMA = "aidrive.snapshot.v0"
+SCHEMA = "aidrive.snapshot.v1"
 
 
 def _short_sheet(ref: str) -> str:
@@ -71,17 +71,58 @@ def find_or_create_prjpcb(project_dir: Path) -> tuple[Path, list[str], list[str]
     return prjpcb, sch, pcb
 
 
+def _pcb_placements_mils(pcb: Any, name: str, warnings: list[str]) -> list[dict[str, Any]]:
+    """提取元件位姿（D2 局部几何）。字段与单位先声明，未经过 Altium 独立对照前标记 unverified。"""
+    placements: list[dict[str, Any]] = []
+    for index, comp in enumerate(getattr(pcb, "components", None) or []):
+        try:
+            x, y = pcb.get_component_origin_mils(index, origin_relative=True)
+        except Exception:
+            try:
+                x = float(comp.get_x_mils())
+                y = float(comp.get_y_mils())
+            except Exception:
+                continue
+        try:
+            rotation = float(comp.get_rotation_degrees())
+        except Exception:
+            rotation = 0.0
+        try:
+            layer = str(comp.get_layer_normalized() or "")
+        except Exception:
+            layer = ""
+        designator = str(getattr(comp, "source_designator", "") or "").strip()
+        footprints = str(getattr(comp, "footprint_description", "") or "").strip()
+        placements.append({
+            "designator": designator,
+            "x": round(float(x), 4),
+            "y": round(float(y), 4),
+            "rotation": round(rotation, 3),
+            "layer": layer,
+            "footprint": footprints,
+            "uniqueId": str(getattr(comp, "unique_id", "") or ""),
+        })
+        if len(placements) >= 5000:
+            warnings.append(f"PCB 元件位姿超过 5000 个，已截断({name})")
+            break
+    return placements
+
+
 def parse(project_dir: Path, out_dir: Path, render_svg: bool, project_name_hint: str = "") -> tuple[dict[str, Any], list[dict], str]:
     import altium_monkey as am
+    from datetime import datetime, timezone
 
     prjpcb, sch_names, pcb_names = find_or_create_prjpcb(project_dir)
     design = am.AltiumDesign.from_prjpcb(str(prjpcb))
     warnings: list[str] = []
     compiled = None
+    compiled_ok = False
 
     snapshot: dict[str, Any] = {
         "schema": SCHEMA,
         "generator": {"tool": "altium-monkey", "version": getattr(am, "__version__", "?")},
+        "sourceKind": "offline_snapshot",
+        "capturedAt": datetime.now(timezone.utc).isoformat(),
         "project": {
             "name": prjpcb.stem.replace("_synthesized", "") or project_name_hint or project_dir.name,
             "filename": prjpcb.name,
@@ -94,6 +135,17 @@ def parse(project_dir: Path, out_dir: Path, render_svg: bool, project_name_hint:
         "bom": [],
         "pcbs": [],
         "warnings": warnings,
+        "warningDetails": [],
+        "units": {"length": "mils", "rotation": "degree", "coordinateFrame": "absolute_board_origin"},
+        "netSemantics": {
+            "scope": "project",
+            "connectivityKind": "unsupported",
+            "completeness": "unsupported",
+            "pinCountAvailable": False,
+        },
+        "completeness": "partial",
+        "capabilities": [],
+        "missingFields": [],
     }
     stats = {
         "componentCount": 0,
@@ -105,6 +157,7 @@ def parse(project_dir: Path, out_dir: Path, render_svg: bool, project_name_hint:
 
     try:
         compiled = design.compile()
+        compiled_ok = True
         summary = compiled.summary
         stats.update(
             componentCount=summary.component_count,
@@ -116,6 +169,7 @@ def parse(project_dir: Path, out_dir: Path, render_svg: bool, project_name_hint:
             snapshot["documents"].append({"filename": _short_sheet(meta.physical_instance_path or meta.room_name or "sheet"), "sheetNumber": ""})
     except Exception as exc:  # 无原理图或编译失败时降级继续
         warnings.append(f"原理图编译降级: {exc}")
+        snapshot["warningDetails"].append({"code": "compile_degraded", "message": str(exc)[:500]})
 
     try:
         dj = design.to_json()
@@ -175,6 +229,52 @@ def parse(project_dir: Path, out_dir: Path, render_svg: bool, project_name_hint:
     except Exception as exc:
         warnings.append(f"BOM 导出降级: {exc}")
 
+    # 数据采集与渲染解耦：关闭 SVG 渲染不能丢失 PCB 统计/板框数据（S1 D0/D1 契约）。
+    pcb_docs: dict[str, Any] = {}
+    for name in pcb_names:
+        pcb_info: dict[str, Any] = {"name": name, "stats": {}, "board": {}}
+        try:
+            pcb = design.load_pcbdoc(name)
+        except Exception:
+            try:
+                pcb = am.AltiumPcbDoc.from_file(str(project_dir / name))
+            except Exception as exc:
+                warnings.append(f"PCB 加载失败({name}): {exc}")
+                snapshot["warningDetails"].append({"code": "pcb_load_failed", "message": f"{name}: {exc}"[:500]})
+                continue
+        pcb_docs[name] = pcb
+        try:
+            outline = pcb.board.outline
+            rect = _outline_rect_mils(outline)
+            stackup = pcb.board.layer_stackup
+            stackup = stackup() if callable(stackup) else stackup
+            pcb_info["board"] = {
+                "outlineRectMils": [float(v) for v in rect] if rect else None,
+                "outlineIsBoundingBox": True,
+                "layerStackupCount": len(stackup or []),
+            }
+            pcb_info["stats"] = {
+                "components": len(pcb.components or []),
+                "pads": len(pcb.pads or []),
+                "tracks": len(pcb.tracks or []),
+                "vias": len(pcb.vias or []),
+                "nets": len(pcb.nets or []),
+            }
+            pcb_info["units"] = {"length": "mils", "rotation": "degree",
+                                 "coordinateFrame": "board_origin_absolute"}
+            placements = _pcb_placements_mils(pcb, name, warnings)
+            pcb_info["placements"] = placements
+            pcb_info["geometry"] = {
+                "placements": len(placements),
+                "source": "pcb_components",
+                "unitsVerified": False,
+                "note": "元件位姿单位/精度未经 Altium 界面或原生报告独立对照；不要据此宣称电气或制造合规",
+            }
+            snapshot["pcbs"].append(pcb_info)
+        except Exception as exc:
+            warnings.append(f"PCB 统计失败({name}): {exc}")
+            snapshot["warningDetails"].append({"code": "pcb_stats_failed", "message": f"{name}: {exc}"[:500]})
+
     svg_manifest: list[dict] = []
     if render_svg:
         # 原理图页渲染
@@ -194,53 +294,64 @@ def parse(project_dir: Path, out_dir: Path, render_svg: bool, project_name_hint:
         except Exception as exc:
             warnings.append(f"原理图渲染不可用: {exc}")
 
-        # PCB 渲染 + 统计
-        for name in pcb_names:
-            pcb_info: dict[str, Any] = {"name": name, "stats": {}, "board": {}}
+        # PCB 渲染（统计已在上面独立采集）
+        for name, pcb in pcb_docs.items():
+            svg_id = f"pcb_{_safe_name(Path(name).stem)}"
             try:
-                pcb = design.load_pcbdoc(name)
+                svg = pcb.to_svg(am.PcbSvgRenderOptions(allow_text_geometry_fallback=True))
             except Exception:
                 try:
-                    pcb = am.AltiumPcbDoc.from_file(str(project_dir / name))
+                    svg = pcb.to_board_outline_svg()
+                    warnings.append(f"PCB 渲染降级为板框({name})")
                 except Exception as exc:
-                    warnings.append(f"PCB 加载失败({name}): {exc}")
+                    warnings.append(f"PCB 渲染失败({name}): {exc}")
                     continue
-            try:
-                outline = pcb.board.outline
-                rect = _outline_rect_mils(outline)
-                stackup = pcb.board.layer_stackup
-                stackup = stackup() if callable(stackup) else stackup
-                pcb_info["board"] = {
-                    "outlineRectMils": [float(v) for v in rect] if rect else None,
-                    "layerStackupCount": len(stackup or []),
-                }
-                pcb_info["stats"] = {
-                    "components": len(pcb.components or []),
-                    "pads": len(pcb.pads or []),
-                    "tracks": len(pcb.tracks or []),
-                    "vias": len(pcb.vias or []),
-                    "nets": len(pcb.nets or []),
-                }
-                snapshot["pcbs"].append(pcb_info)
-            except Exception as exc:
-                warnings.append(f"PCB 统计失败({name}): {exc}")
-            if render_svg:
-                svg_id = f"pcb_{_safe_name(Path(name).stem)}"
-                try:
-                    svg = pcb.to_svg(am.PcbSvgRenderOptions(allow_text_geometry_fallback=True))
-                except Exception:
-                    try:
-                        svg = pcb.to_board_outline_svg()
-                        warnings.append(f"PCB 渲染降级为板框({name})")
-                    except Exception as exc:
-                        warnings.append(f"PCB 渲染失败({name}): {exc}")
-                        continue
-                out_dir.joinpath(f"{svg_id}.svg").write_text(svg, encoding="utf-8")
-                svg_manifest.append({"svgId": svg_id, "kind": "pcb", "title": name, "file": f"{svg_id}.svg"})
+            out_dir.joinpath(f"{svg_id}.svg").write_text(svg, encoding="utf-8")
+            svg_manifest.append({"svgId": svg_id, "kind": "pcb", "title": name, "file": f"{svg_id}.svg"})
 
     snapshot["stats"] = stats
     if isinstance(snapshot["nets"], list) and snapshot["nets"]:
         stats["netCount"] = len(snapshot["nets"])
+
+    # 能力/完整性声明：真实引脚数仅在有编译网表时可用，标签统计永远不是引脚数。
+    compiled_nets = bool(snapshot["nets"]) and all(
+        isinstance(n, dict) and isinstance(n.get("terminals"), list) for n in snapshot["nets"]
+    )
+    if compiled_ok and compiled_nets:
+        snapshot["netSemantics"] = {
+            "scope": "project",
+            "connectivityKind": "compiled_netlist",
+            "completeness": "complete",
+            "pinCountAvailable": True,
+        }
+    elif snapshot["nets"]:
+        snapshot["netSemantics"] = {
+            "scope": "project",
+            "connectivityKind": "partial_netlist",
+            "completeness": "partial",
+            "pinCountAvailable": False,
+        }
+    capabilities: list[str] = []
+    missing: list[str] = []
+    for field, capability in (("components", "component_attributes"), ("bom", "bom_rows"),
+                              ("nets", "compiled_connectivity"), ("pcbs", "pcb_statistics")):
+        if snapshot[field]:
+            capabilities.append(capability)
+        else:
+            missing.append(field)
+    if any(p.get("board", {}).get("outlineRectMils") for p in snapshot["pcbs"] if isinstance(p, dict)):
+        capabilities.append("board_outline")
+    if any(p.get("placements") for p in snapshot["pcbs"] if isinstance(p, dict)):
+        capabilities.append("component_placements")
+    if warnings:
+        capabilities.append("parse_warnings")
+    snapshot["capabilities"] = capabilities
+    snapshot["missingFields"] = missing
+    snapshot["completeness"] = (
+        "unsupported" if not any(snapshot[f] for f in ("components", "nets", "bom", "pcbs"))
+        else "partial" if warnings
+        else "complete"
+    )
     return snapshot, svg_manifest, "design.json"
 
 

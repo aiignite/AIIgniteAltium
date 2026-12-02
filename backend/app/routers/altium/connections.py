@@ -15,9 +15,23 @@ from app.models.system.user import User
 from app.schemas import CamelModel
 from app.security import get_current_user, require_admin
 from app.services.altium.access import get_accessible_connection, visible_connections
-from app.services.altium.audit import audit_out, execute_audited, split_request_id, undo_audit
+from app.services.altium.audit import WRITE_COMMANDS, audit_out, execute_audited, split_request_id, undo_audit
 from app.services.altium.drift import compare_drift
 from app.services.altium.gateway_client import GatewayClient, GatewayError
+from app.services.altium.proposals import (
+    approve_proposal,
+    create_proposal,
+    execute_proposal,
+    get_proposal,
+    list_proposals,
+    reject_proposal,
+)
+from app.services.altium.reconcile import (
+    block_out,
+    reconcile_attempt,
+    resolve_manually,
+    unresolved_writes,
+)
 from app.services.files.access import get_owned_project
 from app.services.system.credentials import encrypt_credential
 from app.services.system.outbound import display_base_url, validate_outbound_url
@@ -56,6 +70,15 @@ class GrantsOut(GrantsIn):
 class CommandIn(CamelModel):
     name: str = Field(min_length=1, max_length=100)
     params: dict = {}
+
+
+class ProposalIn(CamelModel):
+    name: str = Field(min_length=1, max_length=100)
+    params: dict = {}
+
+
+class ManualResolutionIn(CamelModel):
+    reason: str = Field(min_length=4, max_length=500)
 
 
 def _out(c: GatewayConnection) -> ConnectionOut:
@@ -148,13 +171,27 @@ async def run_command(
     db: AsyncSession = Depends(get_db),
     user=Depends(get_current_user),
 ) -> dict:
-    """执行 gateway 命令（读命令直接执行；写命令需带 dry_run/confirmed 参数）。
+    """执行 gateway 命令。
 
-    确认执行的写命令会落审计；请求体可带 ``requestId`` 作为幂等键。
+    读命令直接执行；写命令必须携带已审批的 proposalId，不接受直接 confirmed 调用。
     """
     conn = await get_accessible_connection(db, connection_id, user.id)
     params, request_id = split_request_id(body.params)
     client = GatewayClient(conn.base_url, conn.api_token)
+    if body.name in WRITE_COMMANDS:
+        proposal_id = params.pop("proposalId", None) or params.pop("proposal_id", None)
+        if not proposal_id:
+            raise HTTPException(
+                400,
+                "写命令必须通过变更提案审批：POST /altium/connections/{id}/proposals → approve → execute",
+            )
+        try:
+            return await execute_proposal(
+                db, client=client, connection_id=conn.id,
+                proposal_id=UUID(str(proposal_id)), user_id=user.id,
+            )
+        except ValueError:
+            raise HTTPException(400, "proposalId 格式无效") from None
     try:
         return await execute_audited(
             db,
@@ -164,6 +201,92 @@ async def run_command(
             name=body.name,
             params=params,
             request_id=request_id,
+        )
+    except GatewayError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@router.post("/{connection_id}/proposals")
+async def create_change_proposal(
+    connection_id: UUID,
+    body: ProposalIn,
+    db: AsyncSession = Depends(get_db),
+    user=Depends(get_current_user),
+) -> dict:
+    """生成不可变变更提案：dry-run 预览 + 执行前状态 + 文档身份 + 过期时间。"""
+    conn = await get_accessible_connection(db, connection_id, user.id)
+    try:
+        return await create_proposal(
+            db,
+            client=GatewayClient(conn.base_url, conn.api_token),
+            connection_id=conn.id,
+            user_id=user.id,
+            name=body.name,
+            params=body.params,
+        )
+    except GatewayError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@router.get("/{connection_id}/proposals")
+async def list_change_proposals(
+    connection_id: UUID,
+    limit: int = Query(default=50, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+    user=Depends(get_current_user),
+) -> list[dict]:
+    conn = await get_accessible_connection(db, connection_id, user.id)
+    return await list_proposals(db, connection_id=conn.id, limit=limit)
+
+
+@router.get("/{connection_id}/proposals/{proposal_id}")
+async def get_change_proposal(
+    connection_id: UUID,
+    proposal_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user=Depends(get_current_user),
+) -> dict:
+    conn = await get_accessible_connection(db, connection_id, user.id)
+    return await get_proposal(db, connection_id=conn.id, proposal_id=proposal_id)
+
+
+@router.post("/{connection_id}/proposals/{proposal_id}/approve")
+async def approve_change_proposal(
+    connection_id: UUID,
+    proposal_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user=Depends(get_current_user),
+) -> dict:
+    conn = await get_accessible_connection(db, connection_id, user.id)
+    return await approve_proposal(db, connection_id=conn.id, proposal_id=proposal_id, user_id=user.id)
+
+
+@router.post("/{connection_id}/proposals/{proposal_id}/reject")
+async def reject_change_proposal(
+    connection_id: UUID,
+    proposal_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user=Depends(get_current_user),
+) -> dict:
+    conn = await get_accessible_connection(db, connection_id, user.id)
+    return await reject_proposal(db, connection_id=conn.id, proposal_id=proposal_id)
+
+
+@router.post("/{connection_id}/proposals/{proposal_id}/execute")
+async def execute_change_proposal(
+    connection_id: UUID,
+    proposal_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user=Depends(get_current_user),
+) -> dict:
+    conn = await get_accessible_connection(db, connection_id, user.id)
+    try:
+        return await execute_proposal(
+            db,
+            client=GatewayClient(conn.base_url, conn.api_token),
+            connection_id=conn.id,
+            proposal_id=proposal_id,
+            user_id=user.id,
         )
     except GatewayError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
@@ -206,6 +329,54 @@ async def undo_command(
         raise HTTPException(status_code=502, detail=str(exc))
 
 
+@router.get("/{connection_id}/commands/unresolved")
+async def list_unresolved_commands(
+    connection_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user=Depends(get_current_user),
+) -> dict:
+    """结果仍不可信、会阻断同一对象后续写入的写操作清单。"""
+    conn = await get_accessible_connection(db, connection_id, user.id)
+    rows = await unresolved_writes(db, connection_id=conn.id)
+    return {"connectionId": str(conn.id), "blocking": [block_out(row) for row in rows]}
+
+
+@router.post("/{connection_id}/commands/audit/{audit_id}/reconcile")
+async def reconcile_command(
+    connection_id: UUID,
+    audit_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user=Depends(get_current_user),
+) -> dict:
+    """读回对账：把 unknown/unverified 变成有依据的结论；读不回时保持阻断。"""
+    conn = await get_accessible_connection(db, connection_id, user.id)
+    return await reconcile_attempt(
+        db,
+        client=GatewayClient(conn.base_url, conn.api_token),
+        connection_id=conn.id,
+        audit_id=audit_id,
+    )
+
+
+@router.post("/{connection_id}/commands/audit/{audit_id}/manual-resolution")
+async def resolve_command_manually(
+    connection_id: UUID,
+    audit_id: UUID,
+    body: ManualResolutionIn,
+    db: AsyncSession = Depends(get_db),
+    user=Depends(get_current_user),
+) -> dict:
+    """人在 Altium 里收尾后关闭这条不可信记录：只解除阻断，不标记写入成功。"""
+    conn = await get_accessible_connection(db, connection_id, user.id)
+    return await resolve_manually(
+        db,
+        connection_id=conn.id,
+        audit_id=audit_id,
+        user_id=user.id,
+        reason=body.reason.strip(),
+    )
+
+
 @router.get("/{connection_id}/drift")
 async def live_drift(
     connection_id: UUID,
@@ -226,6 +397,14 @@ async def live_drift(
         "projectId": str(project.id),
         "projectName": project.name,
         "snapshotVersion": project.current_version,
+        "netSemantics": {
+            "sourceKind": "live_altium",
+            "scope": "current_schematic_sheet",
+            "connectivityKind": "label_occurrences",
+            "completeness": "partial",
+            "pinCountAvailable": False,
+            "note": "实时网络对比按网络名匹配；出现次数不是引脚数，悬空判定需编译网表",
+        },
         **compare_drift(
             components.get("items") or [] if isinstance(components, dict) else [],
             nets.get("items") or [] if isinstance(nets, dict) else [],

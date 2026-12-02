@@ -122,7 +122,10 @@ async def test_connections_grants_revocation_and_binding(api, actors, db, monkey
     for suffix, method in (("/test", "post"), ("/live/summary", "get"), ("/screenshot", "get")):
         assert (await api.request(method, item + suffix, headers=auth(actors["alice"]))).status_code == 200
     result = await api.post(PREFIX + "/ai/chat/stream", headers=auth(actors["alice"]), json={"content": "hi", "connectionId": cid})
-    assert result.status_code == 200 and "live-board" in result.text
+    assert result.status_code == 200
+    stream_events = [json.loads(line[6:]) for line in result.text.splitlines() if line.startswith("data: ")]
+    streamed_text = "".join(e.get("text", "") for e in stream_events)
+    assert "live-board" in streamed_text
     events = [json.loads(line[6:]) for line in result.text.splitlines() if line.startswith("data: ")]
     conv_id = events[0]["conversationId"]
     restored = (await api.get(PREFIX + "/ai/conversations", headers=auth(actors["alice"]))).json()[0]

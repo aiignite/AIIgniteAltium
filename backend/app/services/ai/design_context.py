@@ -43,7 +43,11 @@ def _hits(item: dict[str, Any], designators: set[str], words: set[str], *, name_
 
 
 def live_summary_to_context(summary: dict[str, Any], query: str = "") -> str:
-    """gateway 实时摘要 → 提示词上下文文本。"""
+    """gateway 实时摘要 → 提示词上下文文本。
+
+    实时网络数据只代表「当前图页标签出现次数」，必须在上下文里写清楚，
+    否则模型会把 count 当引脚数并误判悬空。
+    """
     if not summary or not summary.get("ok"):
         return ""
     designators, words = intent_terms(query)
@@ -52,6 +56,9 @@ def live_summary_to_context(summary: dict[str, Any], query: str = "") -> str:
     doc = summary.get("document") or {}
     if doc.get("kind"):
         lines.append(f"活动文档: [{doc.get('kind')}] {doc.get('name', '')}")
+    lines.append(
+        f"来源: live_altium · 范围 current_document · 完整性 {summary.get('completeness') or 'partial'}"
+    )
     stats = summary.get("pcbStats") or {}
     if stats:
         lines.append(
@@ -78,13 +85,31 @@ def live_summary_to_context(summary: dict[str, Any], query: str = "") -> str:
     shown_nets = (matched_nets or net_items)[:12]
     if shown_nets:
         label = "（与问题相关）" if matched_nets else ""
-        lines.append(f"网络{label}: " + ", ".join(f"{n.get('name')}({n.get('count')})" for n in shown_nets))
+        lines.append(
+            f"网络标签{label}: "
+            + ", ".join(f"{n.get('name')}(出现{n.get('labelOccurrenceCount', n.get('count', '?'))}次)" for n in shown_nets)
+        )
+        lines.append(
+            "注意: 以上是当前图页网络标签/电源对象出现次数，不是编译网表的引脚数；"
+            "单次出现不能判定悬空，真实连接请查编译后的离线快照。"
+        )
     errors = summary.get("errors") or []
     for e in errors[:3]:
         lines.append(f"注意: {e}")
     if len(comps) > 12 or len(net_items) > 12:
-        lines.append("实时明细请用 altium_find_components / altium_find_nets 按需查询。")
+        lines.append("实时明细请用 altium_find_components / altium_find_nets 按需查询（后者同样只返回标签出现次数）。")
     return "\n".join(lines)
+
+
+def _net_semantics(snapshot: dict[str, Any]) -> dict[str, Any]:
+    existing = snapshot.get("netSemantics")
+    if isinstance(existing, dict) and existing.get("connectivityKind"):
+        return existing
+    nets = snapshot.get("nets") or []
+    if nets and all(isinstance(n, dict) and (isinstance(n.get("terminals"), list)
+                                              or isinstance(n.get("terminalCount"), int)) for n in nets):
+        return {"connectivityKind": "compiled_netlist", "pinCountAvailable": True}
+    return {"connectivityKind": "label_occurrences", "pinCountAvailable": False}
 
 
 def build_design_context(snapshot: dict[str, Any], max_components: int = 12, max_nets: int = 20,
@@ -96,10 +121,20 @@ def build_design_context(snapshot: dict[str, Any], max_components: int = 12, max
     head: list[str] = []
     project = snapshot.get("project") or {}
     stats = snapshot.get("stats") or {}
+    exhaustive = snapshot.get("missingFields") is not None
+    semantics = _net_semantics(snapshot)
+    head.append("（离线快照 · 只读 · 与实时 Altium 可能不同步）")
     head.append(f"工程: {project.get('name', '?')}")
+    if snapshot.get("capturedAt"):
+        head.append(f"采集时间: {snapshot['capturedAt']}")
     head.append(
         f"规模: 元件 {stats.get('componentCount', '?')} / 网络 {stats.get('netCount', '?')} / BOM 行 {stats.get('bomRowCount', '?')}"
     )
+    if snapshot.get("completeness"):
+        head.append(f"完整性: {snapshot['completeness']}")
+    if exhaustive and snapshot.get("missingFields"):
+        head.append(f"缺失数据: {', '.join(str(x) for x in snapshot['missingFields'])}")
+    head.append(f"网络语义: {semantics.get('connectivityKind')}（引脚数可用={bool(semantics.get('pinCountAvailable'))}）")
     docs = snapshot.get("documents") or []
     if docs:
         head.append("文档: " + ", ".join(d.get("filename", "?") for d in docs[:8]))
@@ -129,12 +164,15 @@ def build_design_context(snapshot: dict[str, Any], max_components: int = 12, max
         more = f" …等共 {len(names)} 个" if len(names) > max_nets else ""
         label = "（与问题相关）" if matched_nets else ""
         net_section.append(f"网络{label}: {shown}{more}")
-        single = [n.get("name", "?") for n in nets if _terminal_count(n) <= 1]
-        if single:
-            net_section.append(
-                f"可疑单端网络({len(single)}): {', '.join(single[:15])}"
-                + ("…" if len(single) > 15 else "（完整清单用 find_nets max_terminals=1）")
-            )
+        if semantics.get("pinCountAvailable"):
+            single = [n.get("name", "?") for n in nets if _terminal_count(n) <= 1]
+            if single:
+                net_section.append(
+                    f"可疑单端网络({len(single)}): {', '.join(single[:15])}"
+                    + ("…" if len(single) > 15 else "（完整清单用 find_nets max_terminals=1）")
+                )
+        else:
+            net_section.append("注意: 该快照没有完整编译网表，不能从网络列表判定悬空/单端。")
 
     pcb_section: list[str] = []
     for pcb in snapshot.get("pcbs") or []:

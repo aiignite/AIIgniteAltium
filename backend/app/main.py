@@ -50,6 +50,15 @@ async def bootstrap() -> None:
         await seed_models(db)
         await seed_skills_and_assistants(db)
         await upgrade_legacy_api_keys(db)
+        # 崩溃/回执丢失后停在 executing 的写操作只能转 unknown，等待人工对账，不能自动重发
+        from app.services.altium.audit import reconcile_stale_attempts
+        from app.services.altium.proposals import reconcile_stale_proposals
+
+        stale_audits = await reconcile_stale_attempts(db)
+        stale_proposals = await reconcile_stale_proposals(db)
+        if stale_audits or stale_proposals:
+            logger.warning("已将 %s 条中断命令、%s 条中断提案标记为 unknown，需人工对账",
+                           stale_audits, stale_proposals)
         await db.commit()
 
 
@@ -103,7 +112,9 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/health")
     async def health() -> dict:
-        return {"status": "ok", "app": settings.app_name, "gatewayEnabled": False}
+        # 不报 gateway 状态：连接是按行配置的 alt_connections 记录，全局布尔值只会误导；
+        # 实时可用性请查 POST /api/v1/altium/connections/{id}/test
+        return {"status": "ok", "app": settings.app_name}
 
     return app
 

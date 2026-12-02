@@ -11,6 +11,7 @@ import logging
 import time
 from collections.abc import AsyncGenerator
 from datetime import datetime, timezone
+from typing import Any
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -29,12 +30,16 @@ from app.services.ai.skill_registry import BASE_PROMPT
 from app.services.altium.access import get_accessible_connection
 from app.services.altium.gateway_client import GatewayClient, GatewayError
 from app.services.files.access import get_owned_project
+from app.services.files.contracts import live_contract, snapshot_contract
 from app.services.system.credentials import CredentialError, try_decrypt, validate_credential
 from app.services.system.outbound import validate_outbound_url
 
 logger = logging.getLogger(__name__)
 
 MAX_HISTORY_MESSAGES = 20
+MAX_PROMPT_CHARS = 24000
+# 工具定义与输出预留：历史裁剪时必须给 tools/response 留出空间
+TOOL_DEFS_RESERVE_CHARS = 4000
 MAX_TOOL_ROUNDS = 5
 # 流式生成期间定期落库，客户端断开或进程崩溃时也保留已生成内容
 PARTIAL_COMMIT_SECONDS = 2.0
@@ -45,6 +50,60 @@ _ERROR_CODES = {
     "429": "rate",
     "stream_options": "usage",
 }
+
+# 工具结果进入文本历史时的上限：截图 base64/全板数据不能直接塞进上下文
+MAX_TOOL_RESULT_CHARS = 6000
+
+
+def _image_data_uri(result: Any) -> str:
+    if isinstance(result, dict):
+        data = result.get("data")
+        if isinstance(data, str) and data.startswith("data:image/"):
+            return data
+    return ""
+
+
+def tool_result_for_model(result: Any) -> Any:
+    """工具结果 → 模型可消费的文本：图片走独立内容块，大结果降级为摘要。"""
+    uri = _image_data_uri(result)
+    if uri:
+        compact = {k: v for k, v in result.items() if k != "data"}
+        compact["image"] = "已作为图像内容块提供"
+        return compact
+    try:
+        text = json.dumps(result, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(result)[:MAX_TOOL_RESULT_CHARS]
+    if len(text) <= MAX_TOOL_RESULT_CHARS:
+        return result
+    keys = list(result.keys()) if isinstance(result, dict) else []
+    return {
+        "truncated": True,
+        "originalChars": len(text),
+        "keys": keys,
+        "hint": "结果过大已摘要；请用更精确的过滤条件或分页参数重新查询",
+    }
+
+
+def image_content_message(provider: str, data_uri: str, label: str) -> dict[str, Any]:
+    """按 provider 生成真正的图像内容块，而不是把 data URI 塞进文本历史。"""
+    head, _, payload = data_uri.partition(",")
+    media_type = head[5:].split(";")[0] if head.startswith("data:") else "image/png"
+    if provider == "anthropic":
+        return {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": label},
+                {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": payload}},
+            ],
+        }
+    return {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": label},
+            {"type": "image_url", "image_url": {"url": data_uri}},
+        ],
+    }
 
 
 def _error_code(exc: Exception) -> str:
@@ -111,7 +170,8 @@ async def load_skills(db: AsyncSession, codes: list[str]) -> list:
     return skills
 
 
-def compose_system_prompt(assistant: AIAssistant | None, skills: list, context_text: str) -> str:
+def compose_system_prompt(assistant: AIAssistant | None, skills: list, context_text: str,
+                          blocked: list[dict] | None = None) -> str:
     parts = [BASE_PROMPT]
     if assistant is not None and assistant.system_prompt.strip():
         parts.append("【助手设定】\n" + assistant.system_prompt.strip())
@@ -120,37 +180,70 @@ def compose_system_prompt(assistant: AIAssistant | None, skills: list, context_t
         name = skill.name if hasattr(skill, "name") else skill["name"]
         if template.strip():
             parts.append(f"【技能：{name}】\n" + template.strip())
+    contract_notes = _skill_contract_notes(skills, context_text)
+    if contract_notes:
+        parts.append("【技能契约】\n" + contract_notes)
+    gate_notes = _gate_notes(blocked or [])
+    if gate_notes:
+        parts.append("【技能数据门禁】\n" + gate_notes)
     if context_text:
         parts.append("【设计上下文】\n" + context_text)
     return "\n\n".join(parts)
 
 
 async def build_messages(db: AsyncSession, *, conversation: Conversation, content: str,
-                         assistant: AIAssistant | None, skills: list) -> tuple[list[dict], str]:
-    context_text = ""
+                         assistant: AIAssistant | None, skills: list) -> tuple[list[dict], str, list, list[dict]]:
+    """组装模型消息：离线工程与实时连接可以同时存在，二者摘要都要注入。
+
+    旧实现用 ``if project ... elif connection``，同时关联工程和连接时只会注入其中一类，
+    导致模型对两类数据源的关系产生误判。这里改为独立追加，并分别标注来源。
+
+    返回的第三个值是本轮**真正生效**的技能，第四个值是被剔除的技能与缺失能力：
+    契约要求的数据能力在当前来源里不存在时，技能会被门禁剔除（模板与工具都不下发），
+    并在系统提示词中说明原因。
+    """
+    context_parts: list[str] = []
+    available: set[str] = set()
     if conversation.project_id is not None:
         project = await get_owned_project(db, conversation.project_id, conversation.user_id)
         if project.snapshot:
-            context_text = build_design_context(project.snapshot, query=content)
-    elif conversation.connection_id is not None:
+            offline = build_design_context(project.snapshot, query=content)
+            if offline:
+                context_parts.append("[离线快照来源]\n" + offline)
+            available.update(snapshot_contract(project.snapshot, project_id=str(project.id),
+                                          version=project.current_version).get("capabilities") or [])
+    if conversation.connection_id is not None:
         try:
             conn = await get_accessible_connection(db, conversation.connection_id, conversation.user_id)
             summary = await GatewayClient(conn.base_url, conn.api_token).live_summary()
-            context_text = live_summary_to_context(summary, content)
+            live = live_summary_to_context(summary, content)
+            if live:
+                context_parts.append("[实时连接来源]\n" + live)
+            available.update(live_contract(summary).get("capabilities") or [])
         except Exception as exc:  # noqa: BLE001 —— 实时上下文失败不影响对话
             logger.info("live context unavailable: %s", exc)
+            context_parts.append("[实时连接来源]\n（实时连接当前不可用；实时数据未注入，回答时不要假设已连接）")
+    context_text = "\n\n".join(context_parts)
     if conversation.connection_id is not None:
         context_text = await _append_failed_verifications(db, conversation, context_text)
-    system = compose_system_prompt(assistant, skills, context_text)
+    allowed, blocked = gate_skills_by_capabilities(skills, available)
+    system = compose_system_prompt(assistant, allowed, context_text, blocked)
 
     result = await db.execute(select(Message).where(
         Message.conversation_id == conversation.id, Message.role.in_(["user", "assistant"]),
-        Message.error == "", Message.seq <= conversation.message_count,
+        Message.error == "", Message.seq < conversation.message_count - 1,
     ).order_by(Message.seq.desc()).limit(MAX_HISTORY_MESSAGES))
+    history = [{"role": m.role, "content": m.content} for m in list(result.scalars())[::-1]]
+    # 全链路预算：系统提示词 + 历史 + 当前问题共用同一上限；从最旧的历史开始舍弃，
+    # 但绝不丢弃当前问题本身。
+    budget = MAX_PROMPT_CHARS - TOOL_DEFS_RESERVE_CHARS - len(system) - len(content)
+    used = sum(len(m["content"]) for m in history)
+    while history and used > budget:
+        used -= len(history.pop(0)["content"])
     messages = [{"role": "system", "content": system}]
-    messages.extend({"role": m.role, "content": m.content} for m in list(result.scalars())[::-1])
+    messages.extend(history)
     messages.append({"role": "user", "content": content})
-    return messages, system
+    return messages, system, allowed, blocked
 
 
 async def _append_failed_verifications(db: AsyncSession, conversation: Conversation, context_text: str) -> str:
@@ -163,7 +256,7 @@ async def _append_failed_verifications(db: AsyncSession, conversation: Conversat
             select(AltiumCommandAudit)
             .where(
                 AltiumCommandAudit.connection_id == conversation.connection_id,
-                AltiumCommandAudit.status == "executed",
+                AltiumCommandAudit.status.in_(["executed", "unknown", "unverified", "verification_failed"]),
             )
             .order_by(AltiumCommandAudit.created_at.desc())
             .limit(20)
@@ -179,16 +272,102 @@ async def _append_failed_verifications(db: AsyncSession, conversation: Conversat
 
 
 def _skill_tool_allowlist(assistant: AIAssistant | None, skills: list) -> set[str] | None:
-    """助手 + 技能的可用工具并集；为空表示不限制。"""
-    allowed: set[str] = set(assistant.tool_codes or []) if assistant is not None else set()
+    """有效工具 = 注册且可用 ∩ 助手授权 ∩ 技能请求范围。
+
+    契约技能（contract_version>=1）的空 tool_codes 明确表示「无额外授权」；
+    旧技能保持「空 = 不限制」的兼容语义，避免静默改变既有配置。
+    """
+    allowed: set[str] | None = set(assistant.tool_codes) if assistant is not None and assistant.tool_codes else None
     for skill in skills:
         codes = skill.tool_codes if hasattr(skill, "tool_codes") else skill.get("tool_codes") or []
-        allowed.update(c for c in (codes or []) if c)
-    return allowed or None
+        requested = {c for c in (codes or []) if c}
+        contract = bool((skill.contract_version if hasattr(skill, "contract_version") else skill.get("contract_version", 0)) or 0)
+        if contract:
+            allowed = requested if allowed is None else allowed & requested
+        elif requested:
+            allowed = requested if allowed is None else allowed & requested
+    return allowed
+
+
+def _skill_contract_notes(skills: list, context_text: str) -> str:
+    """把技能的数据能力要求与当前上下文完整性对照，提示模型何时必须报告证据不足。"""
+    lines: list[str] = []
+    for skill in skills:
+        if not (skill.contract_version if hasattr(skill, "contract_version") else skill.get("contract_version", 0)):
+            continue
+        code = skill.code if hasattr(skill, "code") else skill.get("code", "")
+        requires = skill.requires_capabilities if hasattr(skill, "requires_capabilities") else skill.get("requires_capabilities") or []
+        lines.append(
+            f"【技能契约：{code} v{skill.version if hasattr(skill, 'version') else skill.get('version', '')}】"
+            f" 能力要求: {', '.join(requires) or '无'}；"
+            f"输出 schema: {skill.output_schema if hasattr(skill, 'output_schema') else skill.get('output_schema', '')}；"
+            f"缺数据处理: {skill.on_missing_data if hasattr(skill, 'on_missing_data') else skill.get('on_missing_data', '')}。"
+            "不得改写分析器返回的测量值、检查状态与来源；数据不足时明确报告证据不足。"
+        )
+    return "\n".join(lines)
+
+
+def _skill_attr(skill, name: str, default):
+    value = getattr(skill, name) if hasattr(skill, name) else (
+        skill.get(name) if isinstance(skill, dict) else default)
+    return default if value is None else value
+
+
+def _skill_tools(skill) -> set[str]:
+    codes = _skill_attr(skill, "tool_codes", []) or []
+    return {str(c) for c in codes if c}
+
+
+def gate_skills_by_capabilities(skills: list, available: set[str]) -> tuple[list, list[dict]]:
+    """契约技能的数据能力门禁：能力缺失就把该技能整轮剔除。
+
+    剔除是真实的：既不注入技能提示词模板，也不授予该技能请求的工具
+    （见 `revoked_tools`），而不是只在提示词里「提醒」模型数据不够。
+    旧技能（contract_version=0）保持原行为，避免静默改变既有配置。
+    """
+    allowed: list = []
+    blocked: list[dict] = []
+    for skill in skills:
+        if not _skill_attr(skill, "contract_version", 0):
+            allowed.append(skill)
+            continue
+        requires = [c for c in (_skill_attr(skill, "requires_capabilities", []) or []) if c]
+        missing = [c for c in requires if c not in available]
+        if missing:
+            blocked.append({
+                "code": _skill_attr(skill, "code", ""),
+                "name": _skill_attr(skill, "name", ""),
+                "missingCapabilities": missing,
+                "toolCodes": sorted(_skill_tools(skill)),
+            })
+            continue
+        allowed.append(skill)
+    return allowed, blocked
+
+
+def revoked_tools(allowed: list, blocked: list[dict]) -> set[str]:
+    """被剔除技能独占的工具要从本轮工具集里收回；仍被其他生效技能请求的工具保留。"""
+    still_granted = {tool for skill in allowed for tool in _skill_tools(skill)}
+    return {tool for item in blocked for tool in (item.get("toolCodes") or [])} - still_granted
+
+
+def _gate_notes(blocked: list[dict]) -> str:
+    if not blocked:
+        return ""
+    lines = [
+        f"- {item['name'] or item['code']}（{item['code']}）本轮未启用：缺少数据能力 "
+        + ", ".join(item["missingCapabilities"])
+        for item in blocked
+    ]
+    return "\n".join(lines) + (
+        "\n上述技能已被数据门禁剔除，本轮没有执行它们的分析器；"
+        "请明确告知用户缺失项以及可行的补数方式（关联离线工程快照或提供编译网表），"
+        "不得给出「已检查/无问题」的结论。"
+    )
 
 
 async def _build_tools(assistant: AIAssistant | None, skills: list, resolution: ProviderResolution,
-                       context: ToolContext) -> list[dict]:
+                       context: ToolContext, blocked: list[dict] | None = None) -> list[dict]:
     if not resolution.supports_tools:
         logger.info("model %s 不支持 tools，跳过工具装配", resolution.model_name)
         return []
@@ -202,9 +381,11 @@ async def _build_tools(assistant: AIAssistant | None, skills: list, resolution: 
         return []
 
     allowlist = _skill_tool_allowlist(assistant, skills)
-    if allowlist is not None:
-        defs = [d for d in defs if d["function"]["name"] in allowlist]
-    return defs
+    # 门禁剔除技能后收回它独占的工具：剔除只能收窄，绝不能因为技能列表变空而放开全部工具
+    revoked = revoked_tools(skills, blocked or [])
+    return [d for d in defs
+            if d["function"]["name"] not in revoked
+            and (allowlist is None or d["function"]["name"] in allowlist)]
 
 
 def _assistant_meta(assistant: AIAssistant | None) -> dict:
@@ -353,12 +534,16 @@ async def stream_reply(db: AsyncSession, *, user_id: UUID, content: str, convers
             **_assistant_meta(assistant),
             **resolution.summary(),
         }
-        if skill_payload:
-            yield {"type": "skills_activated", "skills": skill_payload}
-
-        messages, _system = await build_messages(db, conversation=conversation, content=content,
-                                                 assistant=assistant, skills=loaded_skills)
-        tool_defs = await _build_tools(assistant, loaded_skills, resolution, current_tool_context())
+        messages, _system, active_skills, blocked_skills = await build_messages(
+            db, conversation=conversation, content=content, assistant=assistant, skills=loaded_skills)
+        activated_codes = {_skill_attr(s, "code", "") for s in active_skills}
+        activated = [item for item in skill_payload if item["code"] in activated_codes]
+        if activated or blocked_skills:
+            yield {"type": "skills_activated", "skills": activated, "blocked": blocked_skills}
+        if blocked_skills:
+            assistant_message.meta = {**(assistant_message.meta or {}), "skillsBlocked": blocked_skills}
+        tool_defs = await _build_tools(assistant, active_skills, resolution, current_tool_context(),
+                                       blocked_skills)
 
         tool_messages: list[dict] = []
         tool_log: list[dict] = []
@@ -435,47 +620,103 @@ async def stream_reply(db: AsyncSession, *, user_id: UUID, content: str, convers
                 )
                 for (call, _meta), result in zip(calls, results):
                     name = call.get("name", "")
-                    tool_log.append({"name": name, "params": call.get("arguments") or {}, "result": result})
-                    yield {"type": "tool_result", "tool": name, "result": result}
+                    tool_log.append({"name": name, "params": call.get("arguments") or {}, "result": tool_result_for_model(result)})
+                    yield {"type": "tool_result", "tool": name, "result": tool_result_for_model(result)}
             else:
                 for call, meta in calls:
                     name = call.get("name", "")
                     args = call.get("arguments") or {}
                     if meta is None:
                         result = {"success": False, "error": f"未知工具: {name}"}
-                        tool_log.append({"name": name, "params": args, "result": result})
+                        tool_log.append({"name": name, "params": args, "result": tool_result_for_model(result)})
                     elif meta["requires_confirmation"]:
-                        try:
-                            preview_payload = await registry.execute(name, **{**args, "dry_run": True})
-                        except Exception as exc:  # noqa: BLE001
-                            preview_payload = {"error": f"预览失败: {exc}"}
-                        preview = preview_payload.get("preview") or preview_payload.get("error") or "（无预览）"
-                        tool_log.append(
-                            {"name": name, "params": args, "requiresConfirmation": True, "preview": preview}
+                        proposal_payload: dict | None = None
+                        preview_payload: dict[str, Any] = {}
+                        context = current_tool_context()
+                        if context.connection_id is not None and context.user_id is not None:
+                            from app.ai_tools import _connection_client
+                            from app.services.altium.proposals import create_proposal
+
+                            client, _conn_error = await _connection_client(context.connection_id, context.user_id)
+                            if client is not None:
+                                try:
+                                    proposal_payload = await create_proposal(
+                                        db,
+                                        client=client,
+                                        connection_id=context.connection_id,
+                                        user_id=context.user_id,
+                                        name=name,
+                                        params=args,
+                                    )
+                                except Exception as exc:  # noqa: BLE001 —— 预览失败退回原直连预览
+                                    logger.info("proposal creation skipped: %s", exc)
+                        if proposal_payload is None:
+                            try:
+                                preview_payload = await registry.execute(name, **{**args, "dry_run": True})
+                            except Exception as exc:  # noqa: BLE001
+                                preview_payload = {"error": f"预览失败: {exc}"}
+                        preview = (
+                            (proposal_payload or {}).get("preview")
+                            or preview_payload.get("preview")
+                            or preview_payload.get("error")
+                            or "（无预览）"
                         )
+                        confirmation = {
+                            "name": name,
+                            "params": args,
+                            "requiresConfirmation": True,
+                            "preview": preview,
+                        }
+                        if proposal_payload:
+                            confirmation.update({
+                                "proposalId": proposal_payload.get("proposalId"),
+                                "operationId": proposal_payload.get("operationId"),
+                                "expiresAt": proposal_payload.get("expiresAt"),
+                                "document": proposal_payload.get("document"),
+                                "risk": proposal_payload.get("risk"),
+                                "paramsHash": proposal_payload.get("paramsHash"),
+                            })
+                        tool_log.append(confirmation)
                         yield {
                             "type": "tool_confirmation_required",
                             "tool": name,
                             "params": args,
                             "preview": preview,
+                            "proposalId": confirmation.get("proposalId"),
+                            "operationId": confirmation.get("operationId"),
+                            "expiresAt": confirmation.get("expiresAt"),
+                            "document": confirmation.get("document"),
+                            "risk": confirmation.get("risk"),
                         }
                         result = {
                             "success": False,
                             "requiresConfirmation": True,
                             "preview": preview,
+                            "proposalId": confirmation.get("proposalId"),
+                            "operationId": confirmation.get("operationId"),
+                            "expiresAt": confirmation.get("expiresAt"),
                             "error": "写操作待用户确认：确认后请回复「确认执行」",
                         }
                     else:
                         result = await registry.execute(name, **args)
-                        tool_log.append({"name": name, "params": args, "result": result})
-                        yield {"type": "tool_result", "tool": name, "result": result}
+                        tool_log.append({"name": name, "params": args, "result": tool_result_for_model(result)})
+                        yield {"type": "tool_result", "tool": name, "result": tool_result_for_model(result)}
                     results.append(result)
             if tool_log:
                 assistant_message.meta = {**(assistant_message.meta or {}), "toolLog": list(tool_log)}
+            image_messages: list[dict] = []
             for (call, _meta), result in zip(calls, results):
                 tool_messages.append(
-                    {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)}
+                    {"role": "tool", "tool_call_id": call["id"],
+                     "content": json.dumps(tool_result_for_model(result), ensure_ascii=False)}
                 )
+                uri = _image_data_uri(result)
+                if uri and resolution.supports_image:
+                    image_messages.append(
+                        image_content_message(resolution.provider, uri,
+                                              f"工具 {call.get('name', '')} 返回的截图（实时来源，非对象选择器）")
+                    )
+            tool_messages.extend(image_messages)
 
         _finish_message(assistant_message, "".join(accumulated), started)
         if usage:

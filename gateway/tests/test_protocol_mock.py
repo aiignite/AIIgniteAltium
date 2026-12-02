@@ -9,7 +9,7 @@ import pytest
 from altium_gateway.commands import COMMANDS, build_live_summary, execute_command, list_commands
 from altium_gateway.drivers.file_bridge import FileBridgeDriver
 from altium_gateway.drivers.mock import MockAltiumDriver
-from altium_gateway.protocol import encode_request, parse_response
+from altium_gateway.protocol import encode_request, encode_value, parse_frame, parse_response
 
 
 def test_protocol_roundtrip():
@@ -213,20 +213,132 @@ def test_find_components_filters_scope_and_limit():
     assert capped["returned"] == 5  # 上限保护，避免一次拉回整板数据
 
 
-def test_find_nets_filters_by_name_and_terminal_count():
+def test_find_nets_filters_by_name_and_label_occurrences():
     driver = MockAltiumDriver()
-    single = execute_command(driver, "altium_find_nets", {"max_terminals": 1})
+    single = execute_command(driver, "altium_find_nets", {"max_label_occurrences": 1})
     assert [i["name"] for i in single["items"]] == ["NetC4_1"]
-    assert single["items"][0]["terminalCount"] == 1
+    assert single["items"][0]["labelOccurrenceCount"] == 1
+    # 语义澄清：标签出现次数不是引脚数，工具不得再输出 terminalCount
+    assert "terminalCount" not in single["items"][0]
+    assert single["connectivityKind"] == "label_occurrences"
+    assert single["pinCountAvailable"] is False
+    assert single["scope"] == "current_schematic_sheet"
+    assert single["completeness"] == "partial"
 
-    heavy = execute_command(driver, "altium_find_nets", {"min_terminals": 20})
+    heavy = execute_command(driver, "altium_find_nets", {"min_label_occurrences": 20})
     assert [i["name"] for i in heavy["items"]] == ["GND"]
 
     usb = execute_command(driver, "altium_find_nets", {"name": "usb"})
     assert {i["name"] for i in usb["items"]} == {"USB_DP", "USB_DM"}
-    assert usb["filters"] == {"name": "usb", "minTerminals": None, "maxTerminals": None}
+    assert usb["filters"] == {"name": "usb", "minLabelOccurrences": None, "maxLabelOccurrences": None}
 
     query_commands = [c for c in COMMANDS.values() if c.post_filter is not None]
     assert {c.name for c in query_commands} == {"altium_find_components", "altium_find_nets"}
     for cmd in query_commands:
         assert cmd.category == "query" and cmd.requires_confirmation is False
+
+
+def test_live_summary_marks_label_semantics():
+    summary = build_live_summary(MockAltiumDriver())
+    assert summary["schematic"]["netSemantics"]["connectivityKind"] == "label_occurrences"
+    assert summary["schematic"]["nets"][0]["labelOccurrenceCount"] == 14
+    assert "terminalCount" not in summary["schematic"]["nets"][0]
+    assert summary["completeness"] == "partial"
+
+
+# ---------- S0 协议可靠性：类型化编码 / 完整帧 / 迟到响应 ----------
+
+
+def test_protocol_v2_typed_values_and_complete_frame():
+    request = encode_request("rid-1", [("pcb_move_component", {"designator": "U1", "x": 1200, "y": 0})])
+    assert request.splitlines()[0] == "PROTO|2"
+    assert "designator=s:U1" in request and "x=i:1200" in request
+
+    response = "\n".join([
+        "RES|0|OK|name=001|count=2|x=0",
+        "END|rid-1",
+    ])
+    ok, results, frame = parse_frame(response, 1, expected_id="rid-1")
+    assert ok and frame.complete and frame.request_id == "rid-1"
+    payload = results[0].to_payload()
+    assert payload["name"] == "001"  # 前导零网络名保持字符串
+    assert payload["count"] == 2
+    assert payload["x"] == 0
+
+
+def test_protocol_rejects_wrong_request_id_and_missing_end():
+    response = "RES|0|OK|reply=PONG\nEND|other"
+    ok, _results, frame = parse_frame(response, 1, expected_id="wanted")
+    assert not ok and "request_id_mismatch" in frame.error
+
+    ok, _results, frame = parse_frame("RES|0|OK|reply=PONG", 1, expected_id="wanted")
+    assert not ok and "incomplete_frame" in frame.error
+
+
+def test_protocol_escapes_unicode_and_separators():
+    raw = "信号|A=B\n2"
+    encoded = encode_value(raw)
+    assert "\n" not in encoded and "|" not in encoded and "=" not in encoded
+    from altium_gateway.protocol import decode_value
+
+    assert decode_value(encoded, "name") == raw
+
+
+def test_file_bridge_quarantines_late_response(tmp_path: Path):
+    """ID 不匹配的迟到响应绝不能被当前请求消费。"""
+    requests_dir = tmp_path / "requests"
+    responses_dir = tmp_path / "responses"
+    requests_dir.mkdir(parents=True, exist_ok=True)
+    responses_dir.mkdir(parents=True, exist_ok=True)
+
+    def fake_altium():
+        while True:
+            req = requests_dir / "request.txt"
+            if req.exists():
+                try:
+                    text = req.read_text(encoding="ascii")
+                except OSError:
+                    time.sleep(0.05)
+                    continue
+                lines = text.splitlines()
+                if not any(line.startswith("END|") for line in lines):
+                    time.sleep(0.05)
+                    continue
+                req_id = next(line.split("|", 1)[1] for line in lines if line.startswith("END|"))
+                # 第一次故意写一个错误 ID 的响应（模拟迟到/残留），随后写正确响应
+                if not (tmp_path / "late_sent").exists():
+                    (tmp_path / "late_sent").write_text("1")
+                    (responses_dir / "response.txt").write_text(
+                        "RES|0|OK|reply=OLD\nEND|stale-request", encoding="ascii"
+                    )
+                    (responses_dir / "response.done").write_text("stale", encoding="ascii")
+                    time.sleep(0.2)
+                (responses_dir / "response.txt").write_text(
+                    f"RES|0|OK|reply=PONG\nEND|{req_id}", encoding="ascii"
+                )
+                (responses_dir / "response.done").write_text(req_id, encoding="ascii")
+                req.unlink()
+            time.sleep(0.05)
+
+    threading.Thread(target=fake_altium, daemon=True).start()
+    driver = FileBridgeDriver(bridge_dir=tmp_path, op_timeout=10)
+    result = driver.execute([("ping", {})], request_id="current-request")
+    assert result[0]["ok"] is True and result[0]["reply"] == "PONG"
+    assert any((responses_dir / "late").iterdir())
+
+
+def test_file_bridge_precondition_change_rejected_in_mock():
+    driver = MockAltiumDriver()
+    ok = execute_command(driver, "altium_move_component", {
+        "designator": "U1", "x": 10, "y": 20, "expect_x": 9999, "confirmed": True,
+    })
+    assert ok["ok"] is False and "precondition_changed" in ok["error"]
+
+
+def test_precondition_rejection_is_definite_failure_not_unknown():
+    driver = MockAltiumDriver()
+    result = execute_command(driver, "altium_move_component", {
+        "designator": "U1", "x": 10, "y": 20, "expect_x": 9999, "confirmed": True,
+    })
+    assert result["ok"] is False
+    assert result["status"] == "rejected" and result["reconcile"] is False

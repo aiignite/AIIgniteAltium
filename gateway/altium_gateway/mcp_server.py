@@ -2,8 +2,8 @@
 
 - stdio（默认）：`python -m altium_gateway.mcp_server` 或 `altium-gateway-mcp`，
   可直接注册到 Claude Desktop / ZCode 等 MCP 客户端。
-- HTTP：`python -m altium_gateway.mcp_server --http` 输出 streamable HTTP 的
-  ASGI 应用路径说明；gateway REST 应用亦在 /mcp 挂载同一服务。
+- HTTP：`python -m altium_gateway.mcp_server --http` 以 streamable HTTP 独立进程运行
+  （FastMCP 自带端口与会话管理）。gateway 的 REST 应用**未**在 /mcp 挂载本服务。
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ def altium_get_schematic_components() -> str:
 
 @mcp.tool()
 def altium_get_schematic_nets() -> str:
-    """列出当前原理图的网络标签/电源端口及连接计数。"""
+    """统计当前原理图页的网络标签/电源对象出现次数（labelOccurrenceCount）。这不是编译网表的引脚数。"""
     return _run("altium_get_schematic_nets")
 
 

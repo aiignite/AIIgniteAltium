@@ -5,7 +5,7 @@ AIDriveAltium 的局域网网关：部署在**装有 Altium Designer 的 Windows
 ```
 AIDriveAltium 后端 ──REST──► altium-gateway :3296 (Windows)
 MCP 客户端 ──stdio(MCP)──►        │
-                                  ▼ 文件乒乓（行式协议 v1，固定文件名）
+                                  ▼ 文件乒乓（行式协议 v2，固定文件名 + 完成标记）
                         Altium 内 AIDriveBridge 驻留脚本（TForm + TTimer）
 ```
 
@@ -31,9 +31,9 @@ MCP 客户端 ──stdio(MCP)──►        │
 
 | 端点 | 说明 |
 |---|---|
-| `GET /health` | 状态、模式、桥目录、`altiumOnline`、命令数 |
-| `GET /tools` | 命令清单（`name/title/description/category/requiresConfirmation/paramsSchema`） |
-| `POST /command/{name}` | 执行命令；写命令需 `dry_run` 或 `confirmed` |
+| `GET /health` | 状态、模式、桥目录、`altiumOnline`、命令数、协议版本、能力与网络语义 |
+| `GET /tools` | 命令清单（含 `version/risk/capabilities/semantics`） |
+| `POST /command/{name}` | 执行命令；写命令需 `dry_run` 预览或 `confirmed` 执行；可带 `operationId` 贯穿桥 |
 | `GET /live/summary` | 聚合实时摘要（工程、PCB 统计、板框、原理图元件/网络，供 LLM 上下文） |
 | `GET /screenshot` | 当前窗口截图（PNG；桥不支持时回退本机 `PrintWindow`，再失败返回占位 SVG） |
 
@@ -43,14 +43,14 @@ MCP 客户端 ──stdio(MCP)──►        │
 
 ## 命令清单
 
-**只读（8）**
+**只读（10：8 个基础查询 + 2 个语义查询）**
 
 | 命令 | 桥 op | 说明 |
 |---|---|---|
 | `altium_ping` | `ping` | 桥连通性 |
 | `altium_get_project_info` | `get_project_info` | 工程名称/路径/活动文档 |
 | `altium_get_schematic_components` | `sch_components` | 原理图元件（位号/值/封装） |
-| `altium_get_schematic_nets` | `sch_nets` | 网络标签/电源端口与连接计数 |
+| `altium_get_schematic_nets` | `sch_nets` | **当前图页标签/电源对象出现次数**（`labelOccurrenceCount`），不是引脚数 |
 | `altium_get_pcb_components` | `pcb_components` | PCB 元件、层、坐标、旋转角 |
 | `altium_get_pcb_stats` | `pcb_stats` | 元件/焊盘/走线/过孔/网络/板框/层数 |
 | `altium_get_stackup` | `get_stackup` | 板层名称列表 |
@@ -61,8 +61,8 @@ MCP 客户端 ──stdio(MCP)──►        │
 | 命令 | 桥 op | 参数 | 说明 |
 |---|---|---|---|
 | `altium_highlight_net` | `pcb_highlight_net` | `net`, `mode` | 高亮/取消高亮网络（仅视觉，不改设计） |
-| `altium_move_component` | `pcb_move_component` | `designator`, `x`, `y` | 移动 PCB 元件（mils） |
-| `altium_rotate_component` | `pcb_rotate_component` | `designator`, `rotation` | 旋转 PCB 元件（0–360°） |
+| `altium_move_component` | `pcb_move_component` | `designator`, `x`, `y`, 可选 `expect_x/expect_y` | 移动 PCB 元件（mils），修改前做邻接前置检查 |
+| `altium_rotate_component` | `pcb_rotate_component` | `designator`, `rotation`, 可选 `expect_rotation` | 旋转 PCB 元件（0–360°），修改前做邻接前置检查 |
 
 ### 写操作确认流程（ADR-001 首版）
 
@@ -75,13 +75,14 @@ POST /command/altium_move_component {"designator":"U1","x":1000,"y":2000}
 POST /command/altium_move_component {"designator":"U1","x":1000,"y":2000,"dry_run":true}
   → {"ok":true,"dryRun":true,"preview":"将元件 U1 从 (2000mils, 1500mils) 移动到 (1000mils, 2000mils)","current":{…}}
 
-POST /command/altium_move_component {"designator":"U1","x":1000,"y":2000,"confirmed":true}
-  → {"ok":true,"command":"altium_move_component","designator":"U1","x":1000,"y":2000}
+POST /command/altium_move_component {"designator":"U1","x":1000,"y":2000,"confirmed":true,"operationId":"…"}
+  → {"ok":true,"command":"altium_move_component","designator":"U1","x":1000,"y":2000,"operationId":"…"}
 ```
 
 - dry-run 会通过只读 `pcb_components` 查询定位元件并生成具体预览；缺参数/未找到元件时直接返回错误。
 - `dry_run`/`dryRun`/`confirmed`/`confirm` 为控制参数，不会下发给桥。
-- 平台侧（AI 工具链）会自动先 dry-run 再弹确认卡，用户确认后才以 `confirmed=true` 执行。
+- 平台侧（AI 工具链）不会直接 `confirmed=true`：先创建不可变提案并审批，执行时再带同一 `operationId` 下发；gateway 的 `confirmed` 只是执行开关，不替代后端审批。
+- 写命令读回验证由平台完成：`checked=false` 一律视为 `unverified`，不能当作成功。
 
 ## MCP 接入
 
@@ -97,15 +98,21 @@ stdio 入口：`altium-gateway-mcp`（或 `python -m altium_gateway.mcp_server`�
 
 > MCP 工具当前只包含只读命令；写命令请走 REST + 确认流程，避免绕过人工确认。
 
-## 桥协议 v1
+## 桥协议 v2
 
-为适配 DelphiScript（无 JSON 解析器），协议采用行式文本，值中不得含换行或 `|`。
+为适配 DelphiScript（无 JSON 解析器），协议仍为行式文本，但增加类型前缀与 UTF-8 `%XX` 转义；`001` 这类网络名保持字符串。
+
+- 请求首行 `PROTO|2`；参数写作 `k=s:<escaped>` / `k=i:<int>` / `k=f:<float>` / `k=b:<0|1>`。
+- 响应必须包含与请求匹配的 `END|<requestId>`；缺少 END 或 ID 不匹配都视为不完整帧。
+- 桥写完 `responses/response.txt` 后再写 `responses/response.done`；gateway 优先使用完成标记，旧桥无标记时退化为「完整帧 + ID 匹配」。
+- 迟到/残留响应归档到 `responses/late/`，超时请求移入 `requests/unknown/`，不会被下一次请求消费。
 
 请求 `requests/request.txt`：
 
 ```
+PROTO|2
 OP|pcb_stats
-OP|pcb_move_component|designator=U1|x=1000|y=2000
+OP|pcb_move_component|designator=s:U1|x=i:1000|y=i:2000
 END|<requestId>
 ```
 

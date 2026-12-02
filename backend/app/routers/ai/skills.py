@@ -27,6 +27,15 @@ class SkillIn(CamelModel):
     keywords: list[str] = []
     tool_codes: list[str] = []
     priority: int = Field(default=50, ge=0, le=100)
+    version: str = "1.0.0"
+    contract_version: int = 0
+    requires_capabilities: list[str] = []
+    requires_freshness: str = ""
+    analyzer_ids: list[str] = []
+    output_schema: str = ""
+    risk_class: str = "read_only"
+    on_missing_data: str = "report_insufficient_data"
+    eval_set: str = ""
     extra_config: dict = {}
     enabled: bool = True
 
@@ -66,6 +75,15 @@ def _out(s: AISkill) -> SkillOut:
         keywords=list(s.keywords or []),
         tool_codes=list(s.tool_codes or []),
         priority=s.priority,
+        version=s.version,
+        contract_version=s.contract_version,
+        requires_capabilities=list(s.requires_capabilities or []),
+        requires_freshness=s.requires_freshness,
+        analyzer_ids=list(s.analyzer_ids or []),
+        output_schema=s.output_schema,
+        risk_class=s.risk_class,
+        on_missing_data=s.on_missing_data,
+        eval_set=s.eval_set,
         extra_config=dict(s.extra_config or {}),
         enabled=s.enabled,
         is_system=s.is_system,
@@ -133,7 +151,10 @@ async def update_skill(
     skill = await db.get(AISkill, skill_id)
     if skill is None or skill.is_deleted:
         raise HTTPException(status_code=404, detail="技能不存在")
-    data = body.model_dump()
+    data = body.model_dump(exclude_unset=True)
+    # 旧客户端不认识契约字段时不能把 contract_version/analyzer_ids 重置为默认值
+    if "code" not in data or data["code"] != skill.code:
+        data.setdefault("code", skill.code)
     if skill.is_system and data["code"] != skill.code:
         raise HTTPException(status_code=400, detail="系统技能不允许修改代码")
     if data["code"] != skill.code:
@@ -177,6 +198,15 @@ async def duplicate_skill(
         keywords=list(skill.keywords or []),
         tool_codes=list(skill.tool_codes or []),
         priority=skill.priority,
+        version=skill.version,
+        contract_version=skill.contract_version,
+        requires_capabilities=list(skill.requires_capabilities or []),
+        requires_freshness=skill.requires_freshness,
+        analyzer_ids=list(skill.analyzer_ids or []),
+        output_schema=skill.output_schema,
+        risk_class=skill.risk_class,
+        on_missing_data=skill.on_missing_data,
+        eval_set=skill.eval_set,
         extra_config=dict(skill.extra_config or {}),
         is_system=False,
         enabled=skill.enabled,

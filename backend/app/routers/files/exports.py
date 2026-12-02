@@ -1,17 +1,21 @@
 """工程输出文件下载：BOM、网络表、输出包与制造输出。"""
 
+import asyncio
 import logging
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
+from app.models.files.snapshot_version import SnapshotVersion
 from app.models.files.uploaded_project import UploadedProject
 from app.security import get_current_user
 from app.services.files import exports, parse_service
 from app.services.files.access import get_owned_project as _get_owned_project
+from app.services.files.artifacts import collect_artifacts
 from app.services.files.export_service import ExportError, generate_manufacturing
 
 logger = logging.getLogger(__name__)
@@ -117,3 +121,25 @@ async def _manufacturing(project: UploadedProject, kind: str) -> bytes:
     except ExportError as exc:
         logger.warning("manufacturing export failed: project=%s kind=%s error=%s", project.id, kind, exc)
         raise HTTPException(500, "制造文件生成失败，请稍后重试或重新解析工程") from exc
+
+
+@router.get("/{project_id}/exports/artifacts")
+async def export_artifacts(
+    project_id: UUID,
+    user=Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """OutJob 产物的磁盘清单：只登记真实存在的 Gerber/钻孔/坐标，配置文件不算制造输出。"""
+    project = await _get_owned_project(db, project_id, user.id)
+    _require_ready(project)
+    row = (await db.execute(
+        select(SnapshotVersion).where(SnapshotVersion.project_id == project.id,
+                                      SnapshotVersion.version == project.current_version)
+    )).scalar_one_or_none()
+    captured_at = row.created_at.timestamp() if row and row.created_at else None
+    return await asyncio.to_thread(
+        collect_artifacts,
+        project.storage_dir,
+        snapshot_version=project.current_version,
+        snapshot_captured_at=captured_at,
+    )

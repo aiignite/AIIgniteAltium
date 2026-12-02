@@ -37,6 +37,9 @@ export interface Snapshot {
     board: { outlineRectMils: number[] | null; layerStackupCount: number }
   }[]
   warnings: string[]
+  completeness?: 'complete' | 'partial' | 'unsupported' | 'stale'
+  missingFields?: string[]
+  netSemantics?: { connectivityKind?: string; pinCountAvailable?: boolean; completeness?: string }
 }
 
 export function ProjectDetailPage() {
@@ -174,6 +177,15 @@ export function ProjectDetailPage() {
           {s.warnings?.length > 0 && (
             <Text size="xs" c="yellow" mb="sm">
               解析警告: {s.warnings.join('；')}
+            </Text>
+          )}
+          {s.completeness && s.completeness !== 'complete' && (
+            <Text size="xs" c="orange" mb="sm">
+              快照完整性：{s.completeness}
+              {s.missingFields?.length ? ` · 缺失数据：${s.missingFields.join('、')}` : ''}
+              {s.netSemantics?.connectivityKind && s.netSemantics.connectivityKind !== 'compiled_netlist'
+                ? ` · 网络语义：${s.netSemantics.connectivityKind}（不能把网络计数当引脚数）`
+                : ''}
             </Text>
           )}
           <DesignDataTabs projectId={project.id} />

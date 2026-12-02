@@ -51,6 +51,7 @@ class MessageOut(CamelModel):
     content: str
     skill: str
     skills: list[dict] = []
+    blocked_skills: list[dict] = []
     tool_log: list[dict] = []
     assistant_name: str = ""
     provider: str
@@ -80,6 +81,7 @@ def _msg_out(m: Message) -> MessageOut:
         content=m.content,
         skill=m.skill,
         skills=list(meta.get("skills") or []),
+        blocked_skills=list(meta.get("skillsBlocked") or []),
         tool_log=list(meta.get("toolLog") or []),
         assistant_name=str(meta.get("assistantName") or ""),
         provider=m.provider,

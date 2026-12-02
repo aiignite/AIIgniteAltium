@@ -189,6 +189,15 @@ async def test_design_query_tools_are_project_scoped(shared_db, actors):
     findings = await run(ctx, "get_review_findings", rule="missing_footprint")
     assert findings["success"] is True and findings["source"] == "computed"
     assert findings["items"][0]["refs"] == ["R7"]
+    assert findings["status"] in ("completed", "partial")
+    assert findings["ruleRuns"]
+    assert all("findingId" in item and "evidenceRefs" in item for item in findings["items"])
+
+    capabilities = await run(ctx, "get_design_capabilities")
+    assert capabilities["success"] is True
+    assert "component_attributes" in capabilities["capabilities"]
+    assert capabilities["source"]["snapshotId"] == f"{project.id}:v1"
+    assert capabilities["completeness"] in ("complete", "partial")
 
     # 边界：未关联工程 / 越权工程 / 模型伪造参数
     assert (await run(ToolContext(user_id=alice.id), "find_components"))["success"] is False
@@ -251,3 +260,114 @@ def test_context_falls_back_to_overview_without_query():
     context = build_design_context(SNAPSHOT)
     assert "主控板" in context and "U1" in context and "可疑单端网络(1): SPI_MISO" in context
     assert "BOM（前 3 行）" in context
+
+
+def test_tool_result_for_model_strips_base64_and_truncates():
+    from app.services.ai.orchestrator import MAX_TOOL_RESULT_CHARS, image_content_message, tool_result_for_model
+
+    uri = "data:image/png;base64," + "A" * 10000
+    compact = tool_result_for_model({"ok": True, "format": "png", "data": uri})
+    assert "data" not in compact and compact["image"] == "已作为图像内容块提供"
+    assert len(str(compact)) < 500
+
+    big = tool_result_for_model({"ok": True, "items": [{"x": "y" * 100} for _ in range(200)]})
+    assert big["truncated"] is True and big["originalChars"] > MAX_TOOL_RESULT_CHARS
+    assert "hint" in big
+
+    anthropic = image_content_message("anthropic", uri, "截图")
+    assert anthropic["content"][1]["type"] == "image"
+    assert anthropic["content"][1]["source"]["media_type"] == "image/png"
+    openai = image_content_message("openai", uri, "截图")
+    assert openai["content"][1]["type"] == "image_url"
+    assert openai["content"][1]["image_url"]["url"].startswith("data:image/png")
+
+
+PLACEMENT_SNAPSHOT = {
+    "project": {"name": "布局板"},
+    "components": [
+        {"designator": "U1", "value": "MCU", "footprint": "LQFP"},
+        {"designator": "C12", "value": "100n", "footprint": "0402"},
+        {"designator": "R7", "value": "10k", "footprint": "0402"},
+    ],
+    "nets": [],
+    "bom": [],
+    "pcbs": [{
+        "name": "Board.PcbDoc",
+        "stats": {"components": 3, "pads": 20},
+        "board": {"outlineRectMils": [0, 0, 5000, 4000]},
+        "placements": [
+            {"designator": "U1", "x": 1000, "y": 2000, "rotation": 0, "layer": "top", "footprint": "LQFP"},
+            {"designator": "C12", "x": 1300, "y": 2400, "rotation": 90, "layer": "top", "footprint": "0402"},
+            {"designator": "R7", "x": 4000, "y": 3500, "rotation": 0, "layer": "bottom", "footprint": "0402"},
+        ],
+    }],
+    "warnings": [],
+}
+
+
+async def test_placement_tools_report_heuristic_and_unverified_units(shared_db, actors):
+    project = await _project(shared_db, actors["alice"].id, name="布局板", snapshot=PLACEMENT_SNAPSHOT)
+    ctx = ToolContext(user_id=actors["alice"].id, project_id=project.id)
+
+    async def run(tool, **params):
+        token = set_tool_context(ctx)
+        try:
+            return await registry.execute(tool, **params)
+        finally:
+            reset_tool_context(token)
+
+    placements = await run("get_pcb_placements", designator="C1")
+    assert [i["designator"] for i in placements["items"]] == ["C12"]
+    assert placements["unitsVerified"] is False
+    assert placements["geometry"]["unitsVerified"] is False
+    assert placements["source"]["capabilities"] and "component_placements" in placements["source"]["capabilities"]
+
+    distance = await run("distance_between_components", first="U1", second="C12")
+    assert distance["category"] == "heuristic"
+    assert distance["distanceMils"] == 500.0
+    assert distance["unitsVerified"] is False
+    assert "不代表焊盘间距" in distance["note"]
+
+    near = await run("find_components_near", x=1000, y=2000, radius_mils=600)
+    assert [i["designator"] for i in near["items"]] == ["U1", "C12"]
+    assert near["category"] == "heuristic"
+
+    missing = await run("distance_between_components", first="U1", second="R99")
+    assert missing["success"] is False and "R99" in missing["error"]
+
+
+async def test_version_diff_tool_requires_explicit_versions(shared_db, actors):
+    from app.models.files.snapshot_version import SnapshotVersion
+
+    project = await _project(shared_db, actors["alice"].id, name="版本板", snapshot=SNAPSHOT)
+    shared_db.add_all([
+        SnapshotVersion(project_id=project.id, version=1, snapshot=SNAPSHOT, svg_manifest=[]),
+        SnapshotVersion(project_id=project.id, version=2, snapshot={
+            **SNAPSHOT,
+            "components": SNAPSHOT["components"] + [
+                {"designator": "C99", "value": "1u", "footprint": "0402"}],
+            "bom": SNAPSHOT["bom"] + [
+                {"designator": "C99", "value": "1u", "footprint": "0402", "dnp": False}],
+        }, svg_manifest=[]),
+    ])
+    await shared_db.commit()
+    ctx = ToolContext(user_id=actors["alice"].id, project_id=project.id)
+
+    async def run(**params):
+        token = set_tool_context(ctx)
+        try:
+            return await registry.execute("get_version_diff", **params)
+        finally:
+            reset_tool_context(token)
+
+    result = await run(base_version=1, target_version=2)
+    assert result["success"] is True
+    assert result["components"]["added"][0]["designator"] == "C99"
+    assert result["baseSnapshotId"] == f"{project.id}:v1"
+    assert result["targetSnapshotId"] == f"{project.id}:v2"
+    assert result["source"]["sourceKind"] == "snapshot_versions"
+
+    missing = await run(base_version=1, target_version=9)
+    assert missing["success"] is False and "可选版本" in missing["error"]
+    same = await run(base_version=1, target_version=1)
+    assert same["success"] is False and "必须不同" in same["error"]

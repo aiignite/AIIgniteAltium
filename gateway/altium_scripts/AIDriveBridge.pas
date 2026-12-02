@@ -64,6 +64,63 @@ Begin
     End;
 End;
 
+{ v2 值编码：%XX 字节转义。响应里也可能出现竖线/等号/换行，必须转义。 }
+Function EscapeValue(const Value: String): String;
+Var
+    I, Code: Integer;
+    Ch: String;
+Begin
+    Result := '';
+    For I := 1 To Length(Value) Do
+    Begin
+        Code := Ord(Value[I]);
+        Ch := Value[I];
+        If (Ch = '%') Or (Ch = '|') Or (Ch = '=') Or (Code = 10) Or (Code = 13) Then
+            Result := Result + '%' + IntToHex(Code, 2)
+        Else If Code < 32 Then
+            Result := Result + '%' + IntToHex(Code, 2)
+        Else
+            Result := Result + Ch;
+    End;
+End;
+
+Function UnescapeValue(const Value: String): String;
+Var
+    I, Code: Integer;
+    Hex: String;
+Begin
+    Result := '';
+    I := 1;
+    While I <= Length(Value) Do
+    Begin
+        If (Value[I] = '%') And (I + 2 <= Length(Value)) Then
+        Begin
+            Hex := Copy(Value, I + 1, 2);
+            Code := StrToIntDef('$' + Hex, -1);
+            If Code >= 0 Then
+            Begin
+                Result := Result + Chr(Code);
+                I := I + 3;
+                Continue;
+            End;
+        End;
+        Result := Result + Value[I];
+        I := I + 1;
+    End;
+End;
+
+{ 请求参数 v2 带类型前缀 s:/i:/f:/b:；旧版无前缀时按原文处理。 }
+Function DecodeParamValue(const Raw: String): String;
+Var
+    Prefix: String;
+Begin
+    Prefix := Copy(Raw, 1, 2);
+    If (Prefix = 's:') Or (Prefix = 'i:') Or (Prefix = 'f:') Or (Prefix = 'b:') Then
+        Result := UnescapeValue(Copy(Raw, 3, MAX_INT))
+    Else
+        Result := UnescapeValue(Raw);
+End;
+
 { ---------- Altium API helpers ---------- }
 
 Function CurrentPCBBoard: IPCB_Board;
@@ -119,6 +176,7 @@ Var
     Count: Integer;
 Begin
     Count := 0;
+    Iterator := Nil;
     Try
         Iterator := Board.BoardIterator_Create;
         Iterator.AddFilter_ObjectSet(ObjectSet);
@@ -129,17 +187,46 @@ Begin
             Count := Count + 1;
             Obj := Iterator.NextPCBObject;
         End;
-        Board.BoardIterator_Destroy(Iterator);
     Except
     End;
+    { Except 吞掉异常后仍要释放迭代器，否则每次失败都泄漏一个板级迭代器 }
+    If Iterator <> Nil Then Board.BoardIterator_Destroy(Iterator);
     Result := Count;
 End;
 
 { ---------- ops ---------- }
 
 Procedure ProcessPing(const OpIndex: Integer; OutLines: TStringList);
+Var
+    Board: IPCB_Board;
+    SchDoc: ISch_Document;
+    Kind, DocName: String;
 Begin
-    OutLines.Add('RES|' + IntToStr(OpIndex) + '|OK|reply=PONG|server=AIDriveBridge|version=1.2');
+    Kind := 'NONE';
+    DocName := '';
+    Try
+        Board := CurrentPCBBoard;
+        If Board <> Nil Then
+        Begin
+            Kind := 'PCB';
+            DocName := ExtractFileName(Board.FileName);
+        End
+        Else
+        Begin
+            SchDoc := CurrentSchDocument;
+            If SchDoc <> Nil Then
+            Begin
+                Kind := 'SCH';
+                DocName := ExtractFileName(SchDoc.DocumentName);
+            End;
+        End;
+    Except
+    End;
+    OutLines.Add('RES|' + IntToStr(OpIndex) + '|OK|reply=PONG|server=AIDriveBridge|version=2.0'
+        + '|protocol=2'
+        + '|capabilities=operation_id,complete_frame,net_semantics,precondition_check'
+        + '|document_kind=' + EscapeValue(Kind)
+        + '|document_name=' + EscapeValue(DocName));
 End;
 
 Procedure ProcessProjectInfo(const OpIndex: Integer; OutLines: TStringList);
@@ -185,8 +272,8 @@ Begin
         End;
     Except
     End;
-    OutLines.Add('RES|' + IntToStr(OpIndex) + '|OK|name=' + Name + '|path=' + Path
-        + '|document_kind=' + Kind + '|document_name=' + DocName);
+    OutLines.Add('RES|' + IntToStr(OpIndex) + '|OK|name=' + EscapeValue(Name) + '|path=' + EscapeValue(Path)
+        + '|document_kind=' + EscapeValue(Kind) + '|document_name=' + EscapeValue(DocName));
 End;
 
 Procedure ProcessSchComponents(const OpIndex: Integer; OutLines: TStringList);
@@ -226,8 +313,8 @@ Begin
             Except
             End;
             Count := Count + 1;
-            OutLines.Add('RES|' + IntToStr(OpIndex) + '|ITEM|designator=' + Designator
-                + '|value=' + Comment + '|footprint=' + LibRef);
+            OutLines.Add('RES|' + IntToStr(OpIndex) + '|ITEM|designator=' + EscapeValue(Designator)
+                + '|value=' + EscapeValue(Comment) + '|footprint=' + EscapeValue(LibRef));
             Component := Iterator.NextSchObject;
         End;
         SchDoc.SchIterator_Destroy(Iterator);
@@ -313,10 +400,16 @@ Begin
         For I := 0 To Names.Count - 1 Do
         Begin
             Count := Count + 1;
-            OutLines.Add('RES|' + IntToStr(OpIndex) + '|ITEM|name=' + Names[I]
-                + '|count=' + Counts[I]);
+            { 语义澄清：sch_nets 统计的是当前图页网络标签/电源对象出现次数，
+              不是编译网表的引脚端子数；字段名与 OK 元数据必须明确这一点。 }
+            OutLines.Add('RES|' + IntToStr(OpIndex) + '|ITEM|name=' + EscapeValue(Names[I])
+                + '|labelOccurrenceCount=' + Counts[I]);
         End;
-        OutLines.Add('RES|' + IntToStr(OpIndex) + '|OK|count=' + IntToStr(Count));
+        OutLines.Add('RES|' + IntToStr(OpIndex) + '|OK|count=' + IntToStr(Count)
+            + '|scope=current_schematic_sheet'
+            + '|connectivity_kind=label_occurrences'
+            + '|completeness=partial'
+            + '|pin_count_available=0');
     Except
         OutLines.Add('RES|' + IntToStr(OpIndex) + '|ERR|sch_nets failed');
     End;
@@ -341,47 +434,51 @@ Begin
             OutLines.Add('RES|' + IntToStr(OpIndex) + '|ERR|no pcb document');
             Exit;
         End;
-        Iterator := Board.BoardIterator_Create;
-        Iterator.AddFilter_ObjectSet(1 shl Ord(eComponentObject));
-        Iterator.AddFilter_Method(eProcessAll);
-        Component := Iterator.FirstPCBObject;
-        While Component <> Nil Do
-        Begin
-            Des := '';
-            Foot := '';
-            LayerName := '';
-            XLoc := 0;
-            YLoc := 0;
-            Rot := 0;
-            Try
-                Des := Component.Name.Text;
-            Except
+        Iterator := Nil;
+        Try
+            Iterator := Board.BoardIterator_Create;
+            Iterator.AddFilter_ObjectSet(1 shl Ord(eComponentObject));
+            Iterator.AddFilter_Method(eProcessAll);
+            Component := Iterator.FirstPCBObject;
+            While Component <> Nil Do
+            Begin
+                Des := '';
+                Foot := '';
+                LayerName := '';
+                XLoc := 0;
+                YLoc := 0;
+                Rot := 0;
+                Try
+                    Des := Component.Name.Text;
+                Except
+                End;
+                Try
+                    Foot := Component.Footprint;
+                Except
+                End;
+                Try
+                    LayerName := Board.LayerName(Component.Layer);
+                Except
+                End;
+                Try
+                    XLoc := Component.XLocation;
+                    YLoc := Component.YLocation;
+                Except
+                End;
+                Try
+                    Rot := Component.Rotation;
+                Except
+                End;
+                Count := Count + 1;
+                OutLines.Add('RES|' + IntToStr(OpIndex) + '|ITEM|designator=' + EscapeValue(Des)
+                    + '|footprint=' + EscapeValue(Foot) + '|layer=' + EscapeValue(LayerName)
+                    + '|x=' + IntToStr(XLoc div 10000) + '|y=' + IntToStr(YLoc div 10000)
+                    + '|rotation=' + IntToStr(Rot div 10));
+                Component := Iterator.NextPCBObject;
             End;
-            Try
-                Foot := Component.Footprint;
-            Except
-            End;
-            Try
-                LayerName := Board.LayerName(Component.Layer);
-            Except
-            End;
-            Try
-                XLoc := Component.XLocation;
-                YLoc := Component.YLocation;
-            Except
-            End;
-            Try
-                Rot := Component.Rotation;
-            Except
-            End;
-            Count := Count + 1;
-            OutLines.Add('RES|' + IntToStr(OpIndex) + '|ITEM|designator=' + Des
-                + '|footprint=' + Foot + '|layer=' + LayerName
-                + '|x=' + IntToStr(XLoc div 10000) + '|y=' + IntToStr(YLoc div 10000)
-                + '|rotation=' + IntToStr(Rot div 10));
-            Component := Iterator.NextPCBObject;
+        Finally
+            If Iterator <> Nil Then Board.BoardIterator_Destroy(Iterator);
         End;
-        Board.BoardIterator_Destroy(Iterator);
         OutLines.Add('RES|' + IntToStr(OpIndex) + '|OK|count=' + IntToStr(Count));
     Except
         OutLines.Add('RES|' + IntToStr(OpIndex) + '|ERR|pcb_components failed');
@@ -413,6 +510,7 @@ Begin
         ViaCount := CountPcbObjects(Board, 1 shl Ord(eViaObject));
         NetCount := CountPcbObjects(Board, 1 shl Ord(eNetObject));
         CompCount := CountPcbObjects(Board, 1 shl Ord(eComponentObject));
+        OutlineIter := Nil;
         Try
             OutlineIter := Board.BoardIterator_Create;
             OutlineIter.AddFilter_ObjectSet(1 shl Ord(eBoardOutlineObject));
@@ -427,9 +525,9 @@ Begin
                 HaveOutline := True;
                 Outline := OutlineIter.NextPCBObject;
             End;
-            Board.BoardIterator_Destroy(OutlineIter);
         Except
         End;
+        If OutlineIter <> Nil Then Board.BoardIterator_Destroy(OutlineIter);
         Try
             Stack := Board.LayerStack;
             If Stack <> Nil Then LayerCount := Stack.Count;
@@ -469,7 +567,7 @@ Begin
             For I := 0 To Stack.Count - 1 Do
             Begin
                 Count := Count + 1;
-                OutLines.Add('RES|' + IntToStr(OpIndex) + '|ITEM|name=' + Stack.LayerObjects[I].Name);
+                OutLines.Add('RES|' + IntToStr(OpIndex) + '|ITEM|name=' + EscapeValue(Stack.LayerObjects[I].Name));
             End;
         End;
         OutLines.Add('RES|' + IntToStr(OpIndex) + '|OK|count=' + IntToStr(Count));
@@ -496,7 +594,7 @@ Begin
         P := Pos(Name + '=', Params[I]);
         If P = 1 Then
         Begin
-            Result := Copy(Params[I], Length(Name) + 2, MAX_INT);
+            Result := DecodeParamValue(Copy(Params[I], Length(Name) + 2, MAX_INT));
             Exit;
         End;
     End;
@@ -534,35 +632,42 @@ Begin
         ModeStr := GetParam(Params, 'mode');
         DoHighlight := True;
         If ModeStr = '0' Then DoHighlight := False;
+        Iterator := Nil;
+        { PreProcess 之后任何异常都必须走 PostProcess，否则板子停在预处理态，
+          后续用户操作与撤销栈都不可信。}
         PCBServer.PreProcess(Board);
-        Iterator := Board.BoardIterator_Create;
-        Iterator.AddFilter_Method(eProcessAll);
-        Obj := Iterator.FirstPCBObject;
-        While Obj <> Nil Do
-        Begin
-            Net := Nil;
-            Try
-                Net := Obj.Net;
-            Except
-            End;
-            If Net <> Nil Then
+        Try
+            Iterator := Board.BoardIterator_Create;
+            Iterator.AddFilter_Method(eProcessAll);
+            Obj := Iterator.FirstPCBObject;
+            While Obj <> Nil Do
             Begin
+                Net := Nil;
                 Try
-                    If Net.Name = NetName Then
-                    Begin
-                        If DoHighlight Then Board.HighlightObject(Obj)
-                        Else Board.DeHighlightObject(Obj);
-                        Count := Count + 1;
-                    End;
+                    Net := Obj.Net;
                 Except
                 End;
+                If Net <> Nil Then
+                Begin
+                    Try
+                        If Net.Name = NetName Then
+                        Begin
+                            If DoHighlight Then Board.HighlightObject(Obj)
+                            Else Board.DeHighlightObject(Obj);
+                            Count := Count + 1;
+                        End;
+                    Except
+                    End;
+                End;
+                Obj := Iterator.NextPCBObject;
             End;
-            Obj := Iterator.NextPCBObject;
+        Finally
+            If Iterator <> Nil Then Board.BoardIterator_Destroy(Iterator);
+            PCBServer.PostProcess(Board);
         End;
-        Board.BoardIterator_Destroy(Iterator);
-        PCBServer.PostProcess(Board);
         OutLines.Add('RES|' + IntToStr(OpIndex) + '|OK|count=' + IntToStr(Count)
-            + '|net=' + NetName + '|mode=' + ModeStr);
+            + '|net=' + EscapeValue(NetName) + '|mode=' + ModeStr
+            + '|document_kind=PCB|document_name=' + EscapeValue(ExtractFileName(Board.FileName)));
     Except
         OutLines.Add('RES|' + IntToStr(OpIndex) + '|ERR|pcb_highlight_net failed');
     End;
@@ -573,11 +678,12 @@ Var
     Board: IPCB_Board;
     Iterator: IPCB_GroupIterator;
     Comp: IPCB_Component;
-    Designator, Des, XStr, YStr: String;
+    Designator, Des, XStr, YStr, ExpX, ExpY, Conflict: String;
     X, Y, OldX, OldY: Integer;
     Found: Boolean;
 Begin
     Found := False;
+    Conflict := '';
     Try
         Board := CurrentPCBBoard;
         If Board = Nil Then
@@ -588,6 +694,8 @@ Begin
         Designator := GetParam(Params, 'designator');
         XStr := GetParam(Params, 'x');
         YStr := GetParam(Params, 'y');
+        ExpX := GetParam(Params, 'expect_x');
+        ExpY := GetParam(Params, 'expect_y');
         If (Designator = '') Or (XStr = '') Or (YStr = '') Then
         Begin
             OutLines.Add('RES|' + IntToStr(OpIndex) + '|ERR|missing designator/x/y params');
@@ -595,45 +703,65 @@ Begin
         End;
         X := StrToInt(XStr);
         Y := StrToInt(YStr);
-        Iterator := Board.BoardIterator_Create;
-        Iterator.AddFilter_ObjectSet(1 shl Ord(eComponentObject));
-        Iterator.AddFilter_Method(eProcessAll);
-        Comp := Iterator.FirstPCBObject;
-        While (Comp <> Nil) And (Not Found) Do
-        Begin
-            Des := '';
-            Try
-                Des := Comp.Name.Text;
-            Except
-            End;
-            If Des = Designator Then
+        Iterator := Nil;
+        Try
+            Iterator := Board.BoardIterator_Create;
+            Iterator.AddFilter_ObjectSet(1 shl Ord(eComponentObject));
+            Iterator.AddFilter_Method(eProcessAll);
+            Comp := Iterator.FirstPCBObject;
+            While (Comp <> Nil) And (Not Found) Do
             Begin
-                OldX := 0;
-                OldY := 0;
+                Des := '';
                 Try
-                    OldX := Comp.XLocation div 10000;
-                    OldY := Comp.YLocation div 10000;
+                    Des := Comp.Name.Text;
                 Except
                 End;
-                PCBServer.PreProcess(Board);
-                Try
-                    Comp.MoveToLocation(MilsToTUnits(X), MilsToTUnits(Y));
-                Except
-                    Comp.XLocation := MilsToTUnits(X);
-                    Comp.YLocation := MilsToTUnits(Y);
+                If Des = Designator Then
+                Begin
+                    OldX := 0;
+                    OldY := 0;
+                    Try
+                        OldX := Comp.XLocation div 10000;
+                        OldY := Comp.YLocation div 10000;
+                    Except
+                    End;
+                    { 邻接前置检查：后端先查再写仍可能被用户在 Altium 中抢先修改，
+                      最终一致性检查放在修改前一刻。 }
+                    If (ExpX <> '') And (StrToIntDef(ExpX, MAX_INT) <> OldX) Then
+                        Conflict := 'x: 期望 ' + ExpX + '，实际 ' + IntToStr(OldX);
+                    If (ExpY <> '') And (StrToIntDef(ExpY, MAX_INT) <> OldY) Then
+                        Conflict := Conflict + ' y: 期望 ' + ExpY + '，实际 ' + IntToStr(OldY);
+                    If Conflict = '' Then
+                    Begin
+                        PCBServer.PreProcess(Board);
+                        Try
+                            Try
+                                Comp.MoveToLocation(MilsToTUnits(X), MilsToTUnits(Y));
+                            Except
+                                Comp.XLocation := MilsToTUnits(X);
+                                Comp.YLocation := MilsToTUnits(Y);
+                            End;
+                        Finally
+                            { 兜底赋值再失败也必须结束预处理，否则板子停在 PreProcess 态 }
+                            PCBServer.PostProcess(Board);
+                        End;
+                    End;
+                    Found := True;
                 End;
-                PCBServer.PostProcess(Board);
-                Found := True;
+                Comp := Iterator.NextPCBObject;
             End;
-            Comp := Iterator.NextPCBObject;
+        Finally
+            If Iterator <> Nil Then Board.BoardIterator_Destroy(Iterator);
         End;
-        Board.BoardIterator_Destroy(Iterator);
-        If Not Found Then
+        If Conflict <> '' Then
+            OutLines.Add('RES|' + IntToStr(OpIndex) + '|ERR|precondition_changed: ' + Conflict)
+        Else If Not Found Then
             OutLines.Add('RES|' + IntToStr(OpIndex) + '|ERR|component not found: ' + Designator)
         Else
-            OutLines.Add('RES|' + IntToStr(OpIndex) + '|OK|designator=' + Designator
+            OutLines.Add('RES|' + IntToStr(OpIndex) + '|OK|designator=' + EscapeValue(Designator)
                 + '|x=' + IntToStr(X) + '|y=' + IntToStr(Y)
-                + '|old_x=' + IntToStr(OldX) + '|old_y=' + IntToStr(OldY));
+                + '|old_x=' + IntToStr(OldX) + '|old_y=' + IntToStr(OldY)
+                + '|document_kind=PCB|document_name=' + EscapeValue(ExtractFileName(Board.FileName)));
     Except
         OutLines.Add('RES|' + IntToStr(OpIndex) + '|ERR|pcb_move_component failed');
     End;
@@ -644,11 +772,12 @@ Var
     Board: IPCB_Board;
     Iterator: IPCB_GroupIterator;
     Comp: IPCB_Component;
-    Designator, Des, RotStr: String;
+    Designator, Des, RotStr, ExpRot, Conflict: String;
     Rot, OldRot: Integer;
     Found: Boolean;
 Begin
     Found := False;
+    Conflict := '';
     Try
         Board := CurrentPCBBoard;
         If Board = Nil Then
@@ -658,44 +787,60 @@ Begin
         End;
         Designator := GetParam(Params, 'designator');
         RotStr := GetParam(Params, 'rotation');
+        ExpRot := GetParam(Params, 'expect_rotation');
         If (Designator = '') Or (RotStr = '') Then
         Begin
             OutLines.Add('RES|' + IntToStr(OpIndex) + '|ERR|missing designator/rotation params');
             Exit;
         End;
         Rot := StrToInt(RotStr);
-        Iterator := Board.BoardIterator_Create;
-        Iterator.AddFilter_ObjectSet(1 shl Ord(eComponentObject));
-        Iterator.AddFilter_Method(eProcessAll);
-        Comp := Iterator.FirstPCBObject;
-        While (Comp <> Nil) And (Not Found) Do
-        Begin
-            Des := '';
-            Try
-                Des := Comp.Name.Text;
-            Except
-            End;
-            If Des = Designator Then
+        Iterator := Nil;
+        Try
+            Iterator := Board.BoardIterator_Create;
+            Iterator.AddFilter_ObjectSet(1 shl Ord(eComponentObject));
+            Iterator.AddFilter_Method(eProcessAll);
+            Comp := Iterator.FirstPCBObject;
+            While (Comp <> Nil) And (Not Found) Do
             Begin
-                OldRot := 0;
+                Des := '';
                 Try
-                    OldRot := Comp.Rotation div 10;
+                    Des := Comp.Name.Text;
                 Except
                 End;
-                PCBServer.PreProcess(Board);
-                Comp.Rotation := Rot * 10;
-                PCBServer.PostProcess(Board);
-                Found := True;
+                If Des = Designator Then
+                Begin
+                    OldRot := 0;
+                    Try
+                        OldRot := Comp.Rotation div 10;
+                    Except
+                    End;
+                    If (ExpRot <> '') And (StrToIntDef(ExpRot, MAX_INT) <> OldRot) Then
+                        Conflict := 'rotation: 期望 ' + ExpRot + '，实际 ' + IntToStr(OldRot);
+                    If Conflict = '' Then
+                    Begin
+                        PCBServer.PreProcess(Board);
+                        Try
+                            Comp.Rotation := Rot * 10;
+                        Finally
+                            PCBServer.PostProcess(Board);
+                        End;
+                    End;
+                    Found := True;
+                End;
+                Comp := Iterator.NextPCBObject;
             End;
-            Comp := Iterator.NextPCBObject;
+        Finally
+            If Iterator <> Nil Then Board.BoardIterator_Destroy(Iterator);
         End;
-        Board.BoardIterator_Destroy(Iterator);
-        If Not Found Then
+        If Conflict <> '' Then
+            OutLines.Add('RES|' + IntToStr(OpIndex) + '|ERR|precondition_changed: ' + Conflict)
+        Else If Not Found Then
             OutLines.Add('RES|' + IntToStr(OpIndex) + '|ERR|component not found: ' + Designator)
         Else
-            OutLines.Add('RES|' + IntToStr(OpIndex) + '|OK|designator=' + Designator
+            OutLines.Add('RES|' + IntToStr(OpIndex) + '|OK|designator=' + EscapeValue(Designator)
                 + '|rotation=' + IntToStr(Rot)
-                + '|old_rotation=' + IntToStr(OldRot));
+                + '|old_rotation=' + IntToStr(OldRot)
+                + '|document_kind=PCB|document_name=' + EscapeValue(ExtractFileName(Board.FileName)));
     Except
         OutLines.Add('RES|' + IntToStr(OpIndex) + '|ERR|pcb_rotate_component failed');
     End;
@@ -723,9 +868,11 @@ Var
     I, J, OpIndex: Integer;
     Line, ReqId, Op: String;
     Parts, Params: TStringList;
+    Done: TStringList;
 Begin
     Req := TStringList.Create;
     OutLines := TStringList.Create;
+    Done := Nil;
     Try
         Try
             Req.LoadFromFile(ReqPath);
@@ -773,11 +920,23 @@ Begin
         OutLines.Add('END|' + ReqId);
 
         EnsureDir(BridgeResponsesDir);
+        { 先清掉旧完成标记，写完响应后再发布标记：网关只有看到标记与匹配 END 才认完成 }
+        Try
+            DeleteFile(BridgeResponsesDir + '\response.done');
+        Except
+        End;
         OutLines.SaveToFile(RespPath);
+        Try
+            Done := TStringList.Create;
+            Done.Add(ReqId);
+            Done.SaveToFile(BridgeResponsesDir + '\response.done');
+        Except
+        End;
 
         ProcessedCount := ProcessedCount + 1;
         DeleteFile(ReqPath);
     Finally
+        If Done <> Nil Then Done.Free;
         Req.Free;
         OutLines.Free;
     End;

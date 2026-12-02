@@ -42,6 +42,21 @@ def _coord(value: Any) -> int | float | None:
     return int(number) if number.is_integer() else number
 
 
+def _precondition_conflict(params: dict[str, Any], place: dict[str, Any]) -> str:
+    """桥侧邻接前置检查：期望状态与当前状态不一致时拒绝执行。"""
+    checks = (("expect_x", "x"), ("expect_y", "y"), ("expect_rotation", "rotation"))
+    for param_key, field in checks:
+        expected = params.get(param_key)
+        if expected is None:
+            continue
+        try:
+            if abs(float(expected) - float(place.get(field, 0))) >= 1e-3:
+                return f"{field}: 期望 {expected}，实际 {place.get(field)}"
+        except (TypeError, ValueError):
+            return f"{field}: 非法期望值 {expected}"
+    return ""
+
+
 class MockAltiumDriver(AltiumDriver):
     """内置演示驱动。
 
@@ -58,7 +73,8 @@ class MockAltiumDriver(AltiumDriver):
                 "rotation": (i * 90) % 360,
             }
 
-    def execute(self, ops: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+    def execute(self, ops: list[tuple[str, dict[str, Any]]],
+                request_id: str | None = None) -> list[dict[str, Any]]:
         return [self._run(op, params) for op, params in ops]
 
     def _run(self, op: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -77,13 +93,17 @@ class MockAltiumDriver(AltiumDriver):
             return {"ok": True, "count": len(_MOCK_COMPONENTS), "items": [dict(c) for c in _MOCK_COMPONENTS], "document": "mock_sch.SchDoc"}
         if op == "sch_nets":
             nets = [
-                {"name": "VCC", "count": 14},
-                {"name": "GND", "count": 22},
-                {"name": "USB_DP", "count": 2},
-                {"name": "USB_DM", "count": 2},
-                {"name": "NetC4_1", "count": 1},
+                {"name": "VCC", "labelOccurrenceCount": 14},
+                {"name": "GND", "labelOccurrenceCount": 22},
+                {"name": "USB_DP", "labelOccurrenceCount": 2},
+                {"name": "USB_DM", "labelOccurrenceCount": 2},
+                {"name": "NetC4_1", "labelOccurrenceCount": 1},
             ]
-            return {"ok": True, "count": len(nets), "items": nets, "document": "mock_sch.SchDoc"}
+            return {
+                "ok": True, "count": len(nets), "items": nets, "document": "mock_sch.SchDoc",
+                "scope": "current_schematic_sheet", "connectivity_kind": "label_occurrences",
+                "completeness": "partial", "pin_count_available": 0,
+            }
         if op == "pcb_components":
             items = []
             for c in _MOCK_COMPONENTS:
@@ -137,8 +157,15 @@ class MockAltiumDriver(AltiumDriver):
             place = self._places.get(designator.upper())
             if place is None:
                 return {"ok": False, "error": f"mock 中未找到元件 {designator}"}
+            conflict = _precondition_conflict(params, place)
+            if conflict:
+                return {"ok": False, "error": "precondition_changed: " + conflict,
+                        "document_kind": "PCB", "document_name": "mock_pcb.PcbDoc"}
+            old = dict(place)
             place["x"], place["y"] = x, y
-            return {"ok": True, "designator": designator, "x": x, "y": y}
+            return {"ok": True, "designator": designator, "x": x, "y": y,
+                    "old_x": old["x"], "old_y": old["y"],
+                    "document_kind": "PCB", "document_name": "mock_pcb.PcbDoc"}
         if op == "pcb_rotate_component":
             designator = str(params.get("designator") or "")
             if not designator:
@@ -149,8 +176,15 @@ class MockAltiumDriver(AltiumDriver):
             place = self._places.get(designator.upper())
             if place is None:
                 return {"ok": False, "error": f"mock 中未找到元件 {designator}"}
+            conflict = _precondition_conflict(params, place)
+            if conflict:
+                return {"ok": False, "error": "precondition_changed: " + conflict,
+                        "document_kind": "PCB", "document_name": "mock_pcb.PcbDoc"}
+            old = dict(place)
             place["rotation"] = rotation % 360
-            return {"ok": True, "designator": designator, "rotation": rotation}
+            return {"ok": True, "designator": designator, "rotation": rotation,
+                    "old_rotation": old["rotation"],
+                    "document_kind": "PCB", "document_name": "mock_pcb.PcbDoc"}
         return {"ok": False, "error": f"mock driver 未实现 op: {op}"}
 
     def is_alive(self) -> bool:

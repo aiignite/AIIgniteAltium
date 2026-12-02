@@ -46,6 +46,7 @@ class ProviderResolution:
     max_tokens: int
     top_p: float
     supports_tools: bool
+    supports_image: bool
     resolution: str
 
     def summary(self) -> dict[str, object]:
@@ -56,6 +57,7 @@ class ProviderResolution:
             "provider": self.provider,
             "modelName": self.model_name,
             "supportsTools": self.supports_tools,
+            "supportsImage": self.supports_image,
             "resolution": self.resolution,
         }
 
@@ -156,5 +158,6 @@ async def resolve(
         max_tokens=int(max_tokens),
         top_p=float(cfg.top_p),
         supports_tools=bool(cfg.supports_tools),
+        supports_image=bool(cfg.supports_image),
         resolution=resolution,
     )

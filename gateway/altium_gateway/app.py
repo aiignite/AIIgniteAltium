@@ -6,7 +6,9 @@
 - POST /command/{name}        执行命令
 - GET  /live/summary          聚合实时设计摘要（LLM 上下文用）
 - GET  /screenshot            截图（svg/png）
-- POST /mcp                   MCP streamable HTTP（亦提供 stdio 入口）
+
+MCP 只通过 stdio 入口提供（`python -m altium_gateway.mcp_server`）；本 REST 应用**没有**
+挂载 /mcp，streamable HTTP 需要 FastMCP 会话管理器的 lifespan，尚未接入。
 """
 
 from __future__ import annotations
@@ -159,6 +161,16 @@ def health() -> dict[str, Any]:
         "bridgeDir": str(settings.bridge_dir),
         "altiumOnline": driver.is_alive(),
         "commands": len(cmd.COMMANDS),
+        "protocolVersion": getattr(driver, "protocol_version", 2),
+        "capabilities": [
+            "operation_id",
+            "complete_frame",
+            "net_semantics",
+            "precondition_check",
+            "proposal_approval",
+        ],
+        "netSemantics": cmd.NET_SEMANTICS,
+        "lastFrameError": getattr(driver, "last_frame_error", ""),
     }
 
 
@@ -170,7 +182,9 @@ def tools() -> list[dict[str, Any]]:
 @app.post("/command/{name}")
 def run_command(name: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
     payload = cmd.execute_command(driver, name, params)
-    if payload.get("ok") is False and not payload.get("requiresConfirmation") and not payload.get("dryRun"):
+    # unknown 状态必须原样回传：写命令可能已在 Altium 生效，后端据此进入对账而不是重发
+    if (payload.get("ok") is False and payload.get("status") not in ("unknown", "rejected")
+            and not payload.get("requiresConfirmation") and not payload.get("dryRun")):
         raise HTTPException(status_code=502, detail=payload.get("error", "Altium op failed"))
     return payload
 

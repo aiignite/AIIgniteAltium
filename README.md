@@ -158,8 +158,8 @@ AIDriveAltium/
 │   └── nginx.conf            # /altium/ 反代到 :3345 backend
 ├── gateway/                  # 实时网关 :3296（部署在 Windows+Altium 机）
 │   └── altium_gateway/
-│       ├── app.py            # FastAPI 网关（/health /tools /command /live/summary /mcp）
-│       ├── commands.py       # 意图命令层注册表（v1: 8 只读查询）
+│       ├── app.py            # FastAPI 网关（/health /tools /command /live/summary /screenshot）
+│       ├── commands.py       # 意图命令层注册表（13 命令：只读查询 + 高亮/移动/旋转写命令）
 │       ├── mcp_server.py     # 把命令层封装为 MCP tools（stdio/HTTP）
 │       ├── protocol.py       # 行式文件乒乓协议 encode_request / parse_response
 │       ├── config.py         # mode (live|mock) + bridge_dir + op_timeout
@@ -187,7 +187,7 @@ AIDriveAltium/
 | 写路径铁律 | LLM → 意图命令层 → 命令执行器 → 文件乒乓桥 → DelphiScript；**文件直改仅限受控例外**（ADR-001） | `gateway/altium_gateway/commands.py`、`ADR-001` |
 | AI 编排 | `BASE_PROMPT + 助手人设 + 技能提示词 + 设计上下文` 四段拼 system prompt；SSE 流式 + `meta/skills_activated/delta/error/done` 五类事件 | `backend/app/services/ai/orchestrator.py` |
 | 技能匹配评分 | 关键词命中 15/技能名 40/code 50/助手绑定 10，阈值 15，Top-3；可手动增删 | `backend/app/routers/ai/skills.py`、`app/services/ai/seed_data.py` |
-| 设计上下文 | 离线快照取「25 元件 + 30 网络 + 12 BOM 行 + 板框」压成紧凑文本，标记单端可疑网络；未选工程时自动注入实时摘要 | `backend/app/services/ai/design_context.py` |
+| 设计上下文 | 离线快照/实时摘要带来源、完整性、缺失字段与网络语义；只有编译网表才标记单端可疑网络，实时标签次数不再当引脚数；全链路字符预算裁剪 | `backend/app/services/ai/design_context.py`、`backend/app/services/files/contracts.py` |
 | 实时连接 | gateway 7 只读语义命令 + 截图，**同一组命令封装为 MCP server**（stdio + HTTP 双入口） | `gateway/altium_gateway/{app,commands,mcp_server}.py` |
 | 协议隔离 | Altium↔gateway 用 `%USERPROFILE%\Documents\AltiumBridge\requests\|responses` 目录 req_/resp_ 文件乒乓；UUID + 5min 心跳 | `gateway/drivers/file_bridge.py`、`gateway/protocol.py` |
 | 助手/技能可配 | 启动幂等补种 4 助手 + 4 技能（不覆盖用户修改）；系统技能不可删改 code，系统助手不可删 | `app/services/ai/seed_data.py` |
@@ -203,7 +203,7 @@ AIDriveAltium/
 | AI | `POST /ai/chat/stream`（SSE）、`/ai/skills(CRUD)`、`POST /ai/skills/resolve`、`/ai/assistants(CRUD)`、`GET /ai/assistants/default` | 流式对话 + 技能解析 + 助手 |
 | 模型 | `/ai/models(CRUD)`、`POST /ai/models/{id}/test` | mock/OpenAI/Anthropic 多 provider |
 | 连接 | `POST /altium/connections`、`POST /altium/connections/{id}/test`、`GET /altium/connections/{id}/live-summary` | Altium gateway 接入 |
-| gateway（:3296） | `GET /health`、`GET /tools`、`POST /command/{name}`、`GET /live/summary`、`GET /screenshot`、`POST /mcp` | 命令层 + MCP 流式 HTTP |
+| gateway（:3296） | `GET /health`、`GET /tools`、`POST /command/{name}`、`GET /live/summary`、`GET /screenshot` | REST 命令层；MCP 另见 `altium_gateway.mcp_server`（stdio） |
 
 完整 OpenAPI 文档见 `http://localhost:3345/docs`。
 
@@ -377,18 +377,21 @@ npm run dev        # http://localhost:3340
 | `find_nets` | 离线快照 | 按网络名片段与端子数过滤（`max_terminals=1` 找悬空网络） |
 | `get_net` | 离线快照 | 单个网络的引脚级完整连接，未命中时给相近网络提示 |
 | `get_bom_rows` | 离线快照 | 按位号/值/封装/DNP 过滤 BOM 行 |
-| `get_review_findings` | 最近一次审查，缺省即时计算 | 按规则/级别/位号取确定性审查结论 |
+| `get_review_findings` / `get_design_capabilities` | 最近一次审查，缺省即时计算 | 返回运行状态、规则状态、证据引用与缺失数据；缺数据时不判通过 |
 | `altium_find_components` / `altium_find_nets` | 实时连接 | 在打开的 Altium 设计里做同样的过滤查询，复用既有桥操作 |
 
 查询工具一律限定在当前对话关联的工程/连接并按所有者校验，返回 `matched / returned / truncated / hint` 信封，默认 20 条、上限 60 条。
 
-### 3.1 写命令审计、幂等与撤销
+### 3.1 变更提案、写命令审计、幂等与撤销
 
-- 仅对用户确认的 `altium_*` 写命令落审计表 `alt_command_audits`（执行人/连接/命令/参数/执行前状态/结果/状态/错误）。
+- **写命令必须走不可变提案**：`POST /altium/connections/{id}/proposals` 生成 dry-run 预览、执行前状态、目标文档与参数 hash；`approve` 后才能在有效期内 `execute`。切换文档、参数变化、过期或重复执行都会被拒绝，审批确认的是这一份具体计划。
+- 执行前先落 `executing` 意图并提交，再下发 gateway；`operationId` 贯穿后端、gateway 与桥。同 `requestId` 不同参数返回 409，不回放不相干结果。
+- 审计表 `alt_command_audits` 记录执行人/连接/命令/参数/执行前状态/结果/`status`/`operationId`/参数摘要/文档身份/错误。
 - `requestId` 为幂等键：同一连接重复提交直接重放首次结果（`replayed=true`），不会二次执行。
-- 移动/旋转元件在确认前用 dry-run 捕获原始位姿；`POST /altium/connections/{id}/commands/audit/{auditId}/undo` 生成确定性逆命令回滚，并新增一条 undo 审计（`undoOfId`）。执行前状态缺失时该记录不可撤销（`canUndo=false`）。
-- 撤销前先复核当前位姿：若该命令之后设计又被改动（坐标/角度与执行后不一致），返回 **409** 并列出差异，不覆盖后续修改；逆命令执行失败时审计保持 `executed`、`canUndo=true`，可再次撤销。
-- **写后即查（Post-Action Verification）**：写命令返回 `ok` 后，用 dry-run 读回受影响对象状态并与命令目标参数做一致性核验，结果内嵌审计 `result.verification`（`checked/ok/expected/actual/issues`）。回读不一致时不轻信 gateway 成功回执，审计标记 `verifyFailed=true`，前端在状态列显示「写后即查·未通过」并列出差异；这些失败项会回喂到下一轮 AI 对话上下文，提示复查或撤销。无状态可回读的命令（如高亮）返回 `checked=false`，不产生误报。撤销本身也是写操作，同样回读确认已恢复。这是 ADR-001 / 辅助级别 L2→L3 的验证门槛。
+- 移动/旋转元件在提案阶段用 dry-run 捕获原始位姿；`POST /altium/connections/{id}/commands/audit/{auditId}/undo` 生成确定性逆命令回滚，并新增一条 undo 审计（`undoOfId`）。读不到当前状态时直接拒绝撤销；`unknown`/`unverified` 记录必须先人工对账。
+- 撤销前先复核当前位姿：若该命令之后设计又被改动（坐标/角度与执行后不一致），返回 **409** 并列出差异，不覆盖后续修改；逆命令未通过回读验证时不标记原记录 `undone`。
+- **写后即查（Post-Action Verification）**：写命令返回 `ok` 后，用 dry-run 读回受影响对象状态并与命令目标参数做一致性核验，结果内嵌审计 `result.verification`（`checked/ok/state/expected/actual/issues`）。回读一致为 `verified`；不一致为 `verification_failed`；没有可回读状态（如高亮）为 `unverified`，**绝不视为通过**。`unknown`/`unverified`/`verification_failed` 会回喂下一轮对话，并阻断自动串联写入。撤销本身也是写操作，同样回读确认已恢复。这是 ADR-001 / 辅助级别 L2→L3 的验证门槛。
+- **结果不可信时的阻断与对账出口**：`unknown`/`unverified`/`verification_failed` 阻断同一对象（对象无法识别时退化到同一文档）上的后续写入——写前闸口返回 409 并列出待处理操作，`GET /{id}/commands/unresolved` 查看清单。`POST /{id}/commands/audit/{auditId}/reconcile` 读回当前位姿，同时与「命令目标」和「执行前状态」比对，结论只有：`applied`→`executed`、`unchanged`→`failed`（未生效）、`drift`→`verification_failed`（仍需人工）、`unreadable`/`inconclusive`（读不回，或没有可对照的执行前快照）→**保持原状态与阻断，不做归因**。读回与撤销都走不通时（例如元件已被删除），`POST /{id}/commands/audit/{auditId}/manual-resolution` 记录「谁/何时/理由」并标为 `manual_review` 解除阻断——它不标记写入已验证，也不允许原提案再执行。撤销路径不受该闸口限制，本身就是出口之一。
 - 实时面板可将当前 Altium 设计与离线快照按位号/网络对比（`GET /altium/connections/{id}/drift?projectId=`），差异汇总可一键交给 AI 解读。
 - 仍无跨命令事务回滚：撤销按单条命令回滚，不保证多条写命令的原子性（ADR-001 后续目标）。
 
@@ -445,12 +448,13 @@ npm run dev        # http://localhost:3340
 | 认证 | `POST /auth/register`、`POST /auth/login`、`GET /auth/me` |
 | 工程 | `GET/POST /files/projects`、`GET/DELETE /files/projects/{id}`、`POST /files/projects/{id}/reparse` |
 | 工程数据 | `GET /files/projects/{id}/components`、`/nets`、`/nets/{net}`、`/bom`、`/svgs`、`/svgs/{svgId}` |
+| 审查 | `POST/GET /files/projects/{id}/reviews`、`GET /files/projects/{id}/reviews/{runId}`、`GET .../report.md`、`GET/PUT /files/projects/{id}/review-config`、`POST/GET /files/projects/{id}/native-reports`、`POST/GET/DELETE /files/projects/{id}/review-exemptions`、`POST .../reviews/{runId}/validate`、`GET /files/projects/{id}/exports/artifacts` |
 | 对话 | `POST /ai/chat/stream`（SSE）、`GET /ai/conversations`、`GET /ai/conversations/{id}/messages`、`GET /ai/conversations/{id}/export.md`、`DELETE /ai/conversations/{id}` |
 | 模型 | `GET/POST /ai/models`、`PUT/DELETE /ai/models/{id}`、`GET /ai/models/providers`、`GET /ai/models/export?format=json\|csv`、`POST /ai/models/test`、`POST /ai/models/{id}/test`（别名 `/test-connection`）、`POST /ai/models/{id}/default`、`POST /ai/models/{id}/duplicate` |
 | 技能 | `GET/POST /ai/skills`、`PUT/DELETE /ai/skills/{id}`、`POST /ai/skills/resolve`、`POST /ai/skills/{id}/duplicate` |
 | 助手 | `GET/POST /ai/assistants`、`PUT/DELETE /ai/assistants/{id}`、`POST /ai/assistants/{id}/default`、`POST /ai/assistants/{id}/duplicate`（别名 `/clone`）、`POST /ai/assistants/{id}/prompt-preview` |
 | AI 工具 | `GET /ai/tools/registry`（工具选择器数据源；带 `?connectionId=` 时只返回该连接会话可用的工具） |
-| 实时连接 | `GET/POST /altium/connections`、`POST /{id}/test`、`POST /{id}/command`、`GET /{id}/live/summary`、`GET /{id}/screenshot`、`GET /{id}/commands/audit`、`POST /{id}/commands/audit/{auditId}/undo`、`GET /{id}/drift?projectId=`、`DELETE /{id}` |
+| 实时连接 | `GET/POST /altium/connections`、`POST /{id}/test`、`POST /{id}/command`（读命令；写命令必须带已审批 `proposalId`）、`GET/POST /{id}/proposals`、`POST /{id}/proposals/{pid}/approve|reject|execute`、`GET /{id}/live/summary`、`GET /{id}/screenshot`、`GET /{id}/commands/audit`、`GET /{id}/commands/unresolved`、`POST /{id}/commands/audit/{auditId}/undo|reconcile|manual-resolution`、`GET /{id}/drift?projectId=`、`DELETE /{id}` |
 | 健康检查 | `GET /health` |
 
 约定：响应统一 camelCase（`CamelModel`），请求同时接受 camelCase / snake_case；工程数据的分页端点返回 `{items, total}`；业务实体软删（`is_deleted`）。
@@ -472,9 +476,9 @@ cd ..
 ```
 
 - 前端检查：`cd frontend && npm run lint && npm run build`（`tsc -b` + Vite 构建）。
-- 后端 pytest（需隔离 PostgreSQL，测试内自动建 schema 并 `alembic upgrade head`）：`cd backend && TEST_DATABASE_URL=postgresql+asyncpg://<user>@127.0.0.1:<port>/<db> pytest -q`，当前 **148 passed**（含迁移基线校验、写命令审计/幂等/撤销冲突、写后即查回读核验、失败核验回喂上下文、漂移、对话导出、工具日志与并发只读工具、工具执行上下文与连接隔离、快照查询工具、上下文预算）。
-- 审查规则金标准评测（纯离线、无需数据库）：`cd backend && pytest tests/test_review_evals.py -q`，**5 passed**（缺陷板查全率 100%、干净板零误报、规则不误触发、命中项带 refs/severity、`summarize` 计数一致）。见 [docs/evals/README.md](docs/evals/README.md)。
-- gateway pytest：`cd gateway && pytest -q`，当前 **15 passed**（协议、mock 驱动状态、写命令 dry-run/confirmed、过滤查询、文件桥）。
+- 后端 pytest（需隔离 PostgreSQL，测试内自动建 schema 并 `alembic upgrade head`）：`cd backend && TEST_DATABASE_URL=postgresql+asyncpg://<user>@127.0.0.1:<port>/<db> pytest -q`，当前 **216 passed**（含迁移基线校验、写命令审计/幂等/撤销冲突、写后即查回读核验、失败核验回喂上下文、不可信写入的阻断范围与对账结论（`applied`/`unchanged`/`drift`/`unreadable`/`inconclusive`）、人工收尾解除阻断、漂移、对话导出、工具日志与并发只读工具、工具执行上下文与连接隔离、快照查询工具、上下文预算）。
+- 审查规则金标准评测（纯离线、无需数据库）：`cd backend && pytest tests/test_review_evals.py -q`，**6 passed**（缺陷板查全率 100%、干净板零误报、规则不误触发、命中项带 refs/severity、`summarize` 计数一致、缺数据板规则状态为 `insufficient_data`）。见 [docs/evals/README.md](docs/evals/README.md)。
+- gateway pytest：`cd gateway && pytest -q`，当前 **26 passed**（协议 v2 类型化/完整帧/迟到响应、mock 驱动状态、写命令 dry-run/confirmed/前置检查、过滤查询、文件桥、桥脚本异常收尾静态守卫）。
 - 脚本清单见 [test/README.md](test/README.md)。
 - 其余后端逻辑（worker 协议、快照结构、文件解析）尚无 pytest 覆盖，建议作为下一步基线（见已知限制）。
 
@@ -494,9 +498,9 @@ bash scripts/deploy-remote.sh                      # rsync + 远程 compose 构�
 | 1 | ~~`start.sh` 3345/3340 与 `vite.config.ts` 3290/3295 不一致~~ **已修复（2026-10-18）** | — | 端口统一为 3340/3345（dev/容器/生产一致），见[端口与地址](#端口与地址) |
 | 2 | ~~无 Alembic 迁移（启动 `create_all` + PG 补列）~~ **已修复** | — | Alembic 0001–0006；启动校验数据库版本与 head 一致，旧库走严格基线采纳（结构不一致即拒绝启动） |
 | 3 | ~~AI API Key 明文存储且原样回显~~ **已修复** | — | Fernet（`enc:v1:`）加密落库，响应只给 `hasKey` / `keyHint`，历史明文启动时自动升级 |
-| 4 | ~~写命令无审计、撤销、事务回滚、幂等键~~ **部分修复（2026-10-30）** | 单命令可审计/幂等/撤销；跨命令事务回滚仍缺失 | 审计表 `alt_command_audits` + `requestId` 幂等 + 确定性逆命令撤销；后续补事务边界 |
-| 5 | 网关 `/mcp` 未挂载（仅文档字符串提及） | 无法用 REST 端口连 MCP | 在 `app.py` 挂载 FastMCP ASGI，或只用 stdio |
-| 6 | `GET /api/v1/health` 的 `gatewayEnabled` 恒为 `false` | 该字段不代表实时状态 | 改查 `alt_connections` 或删除该字段 |
+| 4 | ~~写命令无审计、撤销、幂等键~~ **已补强（2026-11-05）** | 跨命令 ACID 事务仍不承诺；`unknown/unverified` 需人工对账 | 不可变提案审批 + `operationId` 全链路 + 执行前意图落库 + 严格回读验证 + 确定性逆命令撤销 |
+| 5 | ~~网关 `/mcp` 未挂载（仅文档字符串提及）~~ **已澄清（2026-11-05）** | MCP 仍只走 stdio，REST 端口不承载 MCP | 文档已更正为「仅 stdio，或 `python -m altium_gateway.mcp_server --http` 起独立进程」；挂载 streamable HTTP 需 FastMCP 会话管理器的 lifespan，尚未接入 |
+| 6 | ~~`GET /api/v1/health` 的 `gatewayEnabled` 恒为 `false`~~ **已修复（2026-11-05）** | — | 该字段已删除（连接是按行配置的 `alt_connections` 记录，全局布尔值只会误导）；实时可用性查 `POST /api/v1/altium/connections/{id}/test` |
 | 7 | `design_context` 中板框尺寸除以 1000 却仍标注 mil | AI 上下文里的板框数值偏小 | 与快照/前端口径统一（快照已是 mils） |
 | 8 | 个别 PcbDoc（如 jlink_pcb）嵌入字体损坏、板框原点非零 | PCB SVG 视口异常 | worker 增加 viewBox/包围盒归一化；向 altium-monkey 反馈 |
 | 9 | `test/` 手动脚本仍含本机硬编码路径（`E:\Projects\...`、`C:\Users\SEEYAO\...`） | 换机复用前需改路径 | 按需参数化；新截图放 `screenshots/`、新调试脚本放 `test/`，无长期价值直接删除 |
@@ -504,16 +508,13 @@ bash scripts/deploy-remote.sh                      # rsync + 远程 compose 构�
 | 11 | DelphiScript 脚本按公开 RTL API 编写 | 不同 Altium 版本可能需要真机微调 | 已有逐字段 try/except；按版本做兼容矩阵 |
 | 12 | AI 平台新增列（JSONB / TIMESTAMPTZ）的迁移语句未在真实 PostgreSQL 库执行过（SQLite 冒烟只覆盖逻辑） | 缺列导致查询报错 | 重启后端会自动执行；也可手动 `backend/scripts/migrate_ai_platform.py` |
 | 13 | 模型配置写操作默认限管理员（`AI_CONFIG_WRITE_ADMIN_ONLY=true`） | 单人开发时被 403 | 需要放开时在 `backend/.env` 置 `false` |
-| 14 | 旧的 `backend/app/services/ai/providers.py` 已停用但文件仍在（同名 `providers/` 包优先导入） | 阅读时易混淆 | 手工 `git rm backend/app/services/ai/providers.py` |
-| 12 | AI 平台新增列（JSONB / TIMESTAMPTZ）的迁移语句未在真实 PostgreSQL 库执行过（SQLite 冒烟只覆盖逻辑） | 缺列导致查询报错 | 重启后端会自动执行；也可手动 `backend/scripts/migrate_ai_platform.py` |
-| 13 | 模型配置写操作默认限管理员（`AI_CONFIG_WRITE_ADMIN_ONLY=true`） | 单人开发时被 403 | 需要放开时在 `backend/.env` 置 `false` |
-| 14 | 旧的 `backend/app/services/ai/providers.py` 已停用但文件仍在（同名 `providers/` 包优先导入） | 阅读时易混淆 | 手工 `git rm backend/app/services/ai/providers.py` |
+| 14 | ~~旧的 `backend/app/services/ai/providers.py` 已停用但文件仍在（同名 `providers/` 包优先导入）~~ **已删除（2026-11-05）** | — | 死文件已移除，`providers/` 包为唯一实现 |
 
 ## 安全与合规
 
 - **认证**：JWT Bearer；密码 bcrypt；除注册/登录外所有业务端点要求登录。
 - **网关**：可设 `GATEWAY_TOKEN`，后端连接记录保存同一令牌；网关 CORS 全开、无 TLS，**仅限受信局域网**使用。
-- **写操作**：必须 dry-run 后人工确认；已实现单命令审计、`requestId` 幂等与撤销，但**跨命令事务回滚仍缺失**，请勿在生产设计上批量放开写命令。
+- **写操作**：必须生成不可变提案并由人工审批；已实现文档/参数绑定、`operationId`、执行前意图、读回验证与确定性撤销，但**跨命令事务回滚仍不承诺**，`unknown/unverified` 需人工对账，请勿在生产设计上批量放开写命令。
 - **默认口令**：`admin123456`、`SECRET_KEY` 仅用于开发，部署前必须替换。
 - **AGPL-3.0**：离线解析依赖 `altium-monkey`。按其许可证要求，运行在独立 worker 子进程（聚合而非链接），本仓库不复制其源码、不在后端进程内 import；对外分发/对外服务前需重新评估授权。
 

@@ -30,7 +30,7 @@ import {
   IconX,
 } from '@tabler/icons-react'
 import { useNavigate } from 'react-router-dom'
-import { api, streamChat, type ActivatedSkill, type ChatStreamEvent } from '../api/client'
+import { api, streamChat, type ActivatedSkill, type BlockedSkill, type ChatStreamEvent } from '../api/client'
 import { safeFilename, triggerDownload } from '../utils/download'
 import { DesignDataTabs } from '../components/DesignDataTabs'
 import { AssistantPicker, type AssistantItem } from '../components/ai/AssistantPicker'
@@ -59,6 +59,7 @@ interface ChatMessage {
   /** 错误分类（no_model 时展示"去配置模型"入口） */
   code?: string
   skills?: ActivatedSkill[]
+  blockedSkills?: BlockedSkill[]
   assistantName?: string
   /** 本条回答实际使用的模型（meta 事件下发） */
   modelName?: string
@@ -79,6 +80,12 @@ interface ConfirmationRequest {
   tool: string
   params: Record<string, unknown>
   preview?: string
+  /** 审批绑定的不可变提案 */
+  proposalId?: string
+  operationId?: string
+  expiresAt?: string
+  document?: { kind?: string; name?: string }
+  risk?: string
   /** 确认执行后的结果/错误 */
   result?: unknown
   error?: string
@@ -86,9 +93,22 @@ interface ConfirmationRequest {
   /** 执行时使用的连接与幂等键（撤销时复用） */
   connectionId?: string
   requestId?: string
+  verificationState?: 'verified' | 'unverified' | 'verification_failed' | string
   undoing?: boolean
   undoResult?: unknown
   undoError?: string
+}
+
+interface ProposalItem {
+  proposalId: string
+  operationId: string
+  status: string
+  command: string
+  params: Record<string, unknown>
+  preview: string
+  risk: string
+  document?: { kind?: string; name?: string }
+  expiresAt?: string
 }
 
 interface SkillItem {
@@ -184,10 +204,6 @@ function isToolOk(r: unknown): boolean {
     if (rec.ok === true || rec.success === true) return true
   }
   return true
-}
-
-function newRequestId(): string {
-  return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
 }
 
 function auditIdOf(result: unknown): string | null {
@@ -353,6 +369,7 @@ export function WorkbenchPage() {
             role: string
             content: string
             skills: ActivatedSkill[]
+            blockedSkills?: BlockedSkill[]
             assistantName: string
             provider: string
             toolLog?: ToolLogEntry[]
@@ -365,11 +382,49 @@ export function WorkbenchPage() {
               role: m.role as 'user' | 'assistant',
               content: m.content,
               skills: m.skills,
+              blockedSkills: m.blockedSkills ?? [],
               assistantName: m.assistantName,
               provider: m.provider || undefined,
               toolLog: m.toolLog ?? [],
             })),
         )
+        // 刷新后从服务端提案恢复待审批变更，不依赖浏览器内存里的确认卡
+        if (c.connectionId) {
+          try {
+            const proposals = await api.get<ProposalItem[]>(
+              `/altium/connections/${c.connectionId}/proposals?limit=20`,
+            )
+            const pending = proposals.filter(
+              (p) => (p.status === 'awaiting_approval' || p.status === 'approved') &&
+                (!p.expiresAt || new Date(p.expiresAt).getTime() > Date.now()),
+            )
+            if (pending.length > 0) {
+              setMessages((prev) => [
+                ...prev,
+                ...pending.map((p) => ({
+                  role: 'assistant' as const,
+                  content: `（恢复的待审批变更）${p.preview}`,
+                  skills: [] as ActivatedSkill[],
+                  assistantName: '',
+                  toolLog: [] as ToolLogEntry[],
+                  confirmation: {
+                    tool: p.command,
+                    params: p.params,
+                    preview: p.preview,
+                    proposalId: p.proposalId,
+                    operationId: p.operationId,
+                    expiresAt: p.expiresAt,
+                    document: p.document,
+                    risk: p.risk,
+                    connectionId: c.connectionId ?? undefined,
+                  },
+                })),
+              ])
+            }
+          } catch {
+            /* 提案恢复失败不影响历史对话展示 */
+          }
+        }
         setConversationId(c.id)
         setSource(c.connectionId ? 'live' : c.projectId ? 'project' : 'none')
         setProjectId(c.projectId)
@@ -471,11 +526,14 @@ export function WorkbenchPage() {
               return next
             })
           }
-          if (event.type === 'skills_activated' && event.skills) {
-            const activated = event.skills
+          if (event.type === 'skills_activated') {
+            const activated = event.skills ?? []
+            const blocked = event.blocked ?? []
             setMessages((prev) => {
               const next = [...prev]
-              next[next.length - 1] = { ...next[next.length - 1], skills: activated }
+              const last = next[next.length - 1]
+              if (!last) return prev
+              next[next.length - 1] = { ...last, skills: activated, blockedSkills: blocked }
               return next
             })
           }
@@ -525,7 +583,16 @@ export function WorkbenchPage() {
               if (!last) return prev
               next[next.length - 1] = {
                 ...last,
-                confirmation: { tool: event.tool!, params: event.params ?? {}, preview: event.preview },
+                confirmation: {
+                  tool: event.tool!,
+                  params: event.params ?? {},
+                  preview: event.preview,
+                  proposalId: (event as { proposalId?: string }).proposalId,
+                  operationId: (event as { operationId?: string }).operationId,
+                  expiresAt: (event as { expiresAt?: string }).expiresAt,
+                  document: (event as { document?: { kind?: string; name?: string } }).document,
+                  risk: (event as { risk?: string }).risk,
+                },
               }
               return next
             })
@@ -583,7 +650,7 @@ export function WorkbenchPage() {
     void send(question)
   }, [streaming, sourceReady, send, requestedProject, requestedConnection, projectId, connectionId])
 
-  // 写操作确认：直连后端命令代理执行（confirmed=true），带 requestId 保证幂等
+  // 写操作确认：先审批不可变提案，再执行；审批绑定连接/文档/参数 hash
   const confirmTool = useCallback(
     async (i: number, conf: ConfirmationRequest) => {
       if (streaming) return
@@ -602,12 +669,28 @@ export function WorkbenchPage() {
           patch({ executing: false, error: '未关联实时连接：请在左侧选择「Altium 实时连接」后再确认执行' })
           return
         }
-        const requestId = newRequestId()
-        const payload = await api.post<Record<string, unknown>>(`/altium/connections/${connId}/command`, {
-          name: conf.tool,
-          params: { ...conf.params, confirmed: true, requestId },
+        let proposalId = conf.proposalId
+        if (!proposalId) {
+          // 兼容未携带提案的旧事件：先现场生成不可变提案
+          const created = await api.post<{ proposalId?: string }>(
+            `/altium/connections/${connId}/proposals`,
+            { name: conf.tool, params: conf.params },
+          )
+          proposalId = created.proposalId
+        }
+        if (!proposalId) throw new Error('提案生成失败：缺少 proposalId')
+        await api.post(`/altium/connections/${connId}/proposals/${proposalId}/approve`)
+        const payload = await api.post<Record<string, unknown>>(
+          `/altium/connections/${connId}/proposals/${proposalId}/execute`,
+        )
+        patch({
+          executing: false,
+          result: payload,
+          connectionId: connId,
+          proposalId,
+          requestId: typeof payload.operationId === 'string' ? payload.operationId : undefined,
+          verificationState: typeof payload.verificationState === 'string' ? payload.verificationState : undefined,
         })
-        patch({ executing: false, result: payload, connectionId: connId, requestId })
       } catch (e) {
         patch({ executing: false, error: e instanceof Error ? e.message : String(e) })
       } finally {
@@ -659,10 +742,19 @@ export function WorkbenchPage() {
     setMessages((prev) => {
       const next = [...prev]
       const m = next[i]
-      if (m?.confirmation) next[i] = { ...m, confirmation: null }
+      if (m?.confirmation) {
+        const conf = m.confirmation
+        const connId = conf.connectionId ?? connectionId
+        if (conf.proposalId && connId) {
+          void api
+            .post(`/altium/connections/${connId}/proposals/${conf.proposalId}/reject`)
+            .catch(() => {})
+        }
+        next[i] = { ...m, confirmation: null }
+      }
       return next
     })
-  }, [])
+  }, [connectionId])
 
   // 欢迎卡「建议这样提问」：绑定技能 → 技能式提问；否则通用引导
   const suggestions = useMemo(() => {
@@ -970,7 +1062,9 @@ export function WorkbenchPage() {
                   </Box>
                 ) : (
                   <Box key={i} mb="sm">
-                    {(m.skills?.length ?? 0) > 0 && <SkillActivationCard skills={m.skills!} />}
+                    {((m.skills?.length ?? 0) > 0 || (m.blockedSkills?.length ?? 0) > 0) && (
+                      <SkillActivationCard skills={m.skills ?? []} blocked={m.blockedSkills ?? []} />
+                    )}
                     {m.modelName && (
                       <Text size="9px" c="dimmed" mb={2} ml={4}>
                         {m.provider} · {m.modelName}
@@ -1066,9 +1160,28 @@ export function WorkbenchPage() {
                             预览：{m.confirmation.preview}
                           </Text>
                         )}
+                        {m.confirmation.proposalId && (
+                          <Text size="10px" c="dimmed" style={{ marginTop: 2 }}>
+                            提案 {m.confirmation.proposalId.slice(0, 8)} · 风险 {m.confirmation.risk ?? 'design_state'}
+                            {m.confirmation.document?.name ? ` · 文档 ${m.confirmation.document.name}` : ''}
+                            {m.confirmation.expiresAt
+                              ? ` · 有效至 ${new Date(m.confirmation.expiresAt).toLocaleTimeString()}`
+                              : ''}
+                          </Text>
+                        )}
                         {m.confirmation.result !== undefined && (
                           <Text size="11px" style={{ marginTop: 4, color: isToolOk(m.confirmation.result) ? '#047857' : '#b91c1c' }}>
                             执行结果：{resultText(m.confirmation.result)}
+                          </Text>
+                        )}
+                        {m.confirmation.verificationState === 'unverified' && (
+                          <Text size="11px" style={{ marginTop: 4, color: '#b45309' }}>
+                            未验证：写命令已返回，但没有可用的状态回读；结果未知，禁止自动重试。
+                          </Text>
+                        )}
+                        {m.confirmation.verificationState === 'verification_failed' && (
+                          <Text size="11px" style={{ marginTop: 4, color: '#b91c1c' }}>
+                            验证失败：回读状态与目标不一致，请人工核对后再决定撤销。
                           </Text>
                         )}
                         {m.confirmation.result !== undefined &&

@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 _CONTROL_KEYS = frozenset({"dry_run", "dryRun", "confirmed", "confirm", "requestId", "request_id"})
+_READBACK_UNITS = {"x": "mils", "y": "mils", "rotation": "degree"}
 
 
 def _same_value(expected: Any, actual: Any) -> bool:
@@ -40,7 +41,8 @@ def _diff(expected: dict[str, Any], actual: dict[str, Any]) -> list[str]:
 
 
 def _not_checked(reason: str) -> dict[str, Any]:
-    return {"checked": False, "ok": True, "issues": [], "note": reason}
+    """未核验不是通过：读不到必要状态时必须显式标记 unverified。"""
+    return {"checked": False, "ok": False, "state": "unverified", "issues": [], "note": reason}
 
 
 async def _read_back(client, command: str, params: dict[str, Any]) -> dict[str, Any] | None:
@@ -70,26 +72,75 @@ async def verify_write(client, command: str, params: dict[str, Any]) -> dict[str
     result: dict[str, Any] = {
         "checked": True,
         "ok": not issues,
+        "state": "verified" if not issues else "verification_failed",
         "expected": expected,
         "actual": {k: actual.get(k) for k in expected},
         "issues": issues,
+        "units": dict(_READBACK_UNITS),
     }
     if issues:
         result["note"] = "写入返回成功但回读状态与目标不一致，可能未生效或被后续改动覆盖"
     return result
 
 
+async def reconcile_state(client, command: str, params: dict[str, Any],
+                          before: dict[str, Any] | None = None) -> dict[str, Any]:
+    """对账读回：把对象当前状态同时与「命令目标」和「执行前状态」比对。
+
+    ``outcome`` 只有五种结论：
+
+    - ``applied``：当前状态等于目标状态，写入确实落地。
+    - ``unchanged``：当前状态仍等于执行前状态，写入没有生效。
+    - ``drift``：既不是目标也不是执行前，期间还有人改动过设计。
+    - ``inconclusive``：读到了状态，但没有可对照的执行前快照，不做归因。
+    - ``unreadable``：读不到状态。此时**不做任何推断**，未知继续保持未知。
+    """
+    expected = _expected_from_params(command, params)
+    if not expected:
+        return {"outcome": "unreadable", "expected": {},
+                "reason": "该命令没有可回读的设计状态，无法用读回对账"}
+    actual = await _read_back(client, command, params)
+    if actual is None:
+        return {"outcome": "unreadable", "expected": expected,
+                "reason": "gateway 未提供该对象的状态读回"}
+    observed = {k: actual.get(k) for k in expected}
+    issues = _diff(expected, actual)
+    payload = {"expected": expected, "actual": observed, "units": dict(_READBACK_UNITS)}
+    if not issues:
+        return {"outcome": "applied", **payload}
+    comparable = bool(before) and all(k in before for k in expected)
+    if not comparable:
+        # 没有可对照的执行前状态，就无权断言「未生效」或「被改动」
+        return {"outcome": "inconclusive",
+                "reason": "缺少完整的执行前状态快照，读回又与目标不一致，无法判定是未生效还是被后续改动",
+                **payload}
+    if all(_same_value(before[k], observed[k]) for k in expected):
+        return {"outcome": "unchanged", **payload}
+    return {"outcome": "drift", "issues": issues, **payload}
+
+
+def verification_state(verification: dict[str, Any] | None) -> str:
+    """verified / unverified / verification_failed。checked=false 永远不是通过。"""
+    verification = verification or {}
+    if not verification.get("checked"):
+        return "unverified"
+    return "verified" if verification.get("ok") else "verification_failed"
+
+
 def verification_status(rows: list[Any]) -> list[dict[str, Any]]:
-    """从审计记录里挑出「写后核验未通过」的条目，供下一轮对话回喂模型自我修正。"""
+    """从审计记录里挑出「写后核验未通过/未验证」的条目，供下一轮对话回喂模型自我修正。"""
     flagged: list[dict[str, Any]] = []
     for audit in rows:
         verification = (audit.result or {}).get("verification") or {}
-        if verification.get("checked") and not verification.get("ok"):
+        state = verification.get("state") or verification_state(verification)
+        if state in ("verification_failed", "unverified") or getattr(audit, "status", "") in ("unknown", "unverified", "verification_failed"):
             flagged.append({
                 "command": audit.command,
                 "params": audit.params or {},
-                "issues": verification.get("issues") or [],
+                "issues": verification.get("issues") or [verification.get("note") or "结果未验证"],
                 "auditId": str(audit.id),
+                "state": state,
+                "auditStatus": getattr(audit, "status", ""),
             })
     return flagged
 
@@ -97,10 +148,15 @@ def verification_status(rows: list[Any]) -> list[dict[str, Any]]:
 def verification_to_context(flagged: list[dict[str, Any]]) -> str:
     if not flagged:
         return ""
-    lines = ["【写后即查·未通过】以下写操作回读状态与目标不一致，请核对后决定是否重新执行或撤销："]
+    lines = ["【写后即查·未通过或未验证】以下写操作的结果不可确认，请核对后决定是否重新执行、撤销或人工对账："]
     for item in flagged[:5]:
         refs = item["params"].get("designator") or item["params"].get("net") or ""
+        state = item.get("state") or item.get("auditStatus") or ""
         issues = "；".join(item["issues"])
-        lines.append(f"  - {item['command']} {refs}：{issues}")
-    lines.append("  （可用 altium_get_pcb_components / altium_find_components 复查当前状态，必要时撤销该审计记录）")
+        lines.append(f"  - {item['command']} {refs} [{state}]：{issues}")
+    lines.append(
+        "  （这类状态会阻断同一对象的后续写入；请让用户先读回对账 "
+        "POST /api/v1/altium/connections/{connection_id}/commands/audit/{audit_id}/reconcile，或撤销该操作，"
+        "不要自动重发写命令）"
+    )
     return "\n".join(lines)

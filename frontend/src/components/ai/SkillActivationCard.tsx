@@ -9,14 +9,34 @@ export interface ActivatedSkillInfo {
   reasons?: string[]
 }
 
-interface SkillActivationCardProps {
-  skills: ActivatedSkillInfo[]
+export interface BlockedSkillInfo {
+  code: string
+  name?: string
+  missingCapabilities: string[]
 }
 
-/** 复刻 AIIgnitePLM SkillActivationCard：消息内“已激活 N 个技能”绿色卡片 */
-export function SkillActivationCard({ skills }: SkillActivationCardProps) {
-  const [expanded, setExpanded] = useState(false)
-  if (skills.length === 0) return null
+interface SkillActivationCardProps {
+  skills: ActivatedSkillInfo[]
+  blocked?: BlockedSkillInfo[]
+}
+
+const CAPABILITY_LABELS: Record<string, string> = {
+  component_attributes: '器件属性',
+  compiled_connectivity: '编译网表（连接关系）',
+  bom_rows: 'BOM 行',
+  pcb_statistics: 'PCB 统计',
+  board_outline: '板框',
+  label_occurrences: '网络标签出现',
+  parse_warnings: '解析告警',
+}
+
+const capabilityLabel = (key: string) => CAPABILITY_LABELS[key] ?? key
+
+/** 复刻 AIIgnitePLM SkillActivationCard：消息内“已激活 N 个技能”绿色卡片，
+ * 并显示被数据门禁剔除的技能与缺失能力（剔除不等于“检查通过”）。 */
+export function SkillActivationCard({ skills, blocked = [] }: SkillActivationCardProps) {
+  const [expanded, setExpanded] = useState(blocked.length > 0 && skills.length === 0)
+  if (skills.length === 0 && blocked.length === 0) return null
 
   return (
     <div className="ai-skill-card" style={{ marginBottom: 8, fontSize: 11, padding: '6px 10px' }}>
@@ -38,7 +58,10 @@ export function SkillActivationCard({ skills }: SkillActivationCardProps) {
         }}
       >
         <IconSparkles size={12} />
-        已激活 {skills.length} 个技能
+        {skills.length > 0 ? `已激活 ${skills.length} 个技能` : '本轮没有技能运行'}
+        {blocked.length > 0 && (
+          <span style={{ color: '#b45309', fontWeight: 700 }}>· {blocked.length} 个因数据不足未启用</span>
+        )}
         <IconChevronDown
           size={12}
           style={{ marginLeft: 'auto', transition: 'transform .15s', transform: expanded ? 'rotate(180deg)' : 'none' }}
@@ -68,6 +91,23 @@ export function SkillActivationCard({ skills }: SkillActivationCardProps) {
               {s.reasons && s.reasons.length > 0 && (
                 <span style={{ fontSize: 9, color: '#059669', opacity: 0.7 }}>{s.reasons.join(' · ')}</span>
               )}
+            </div>
+          ))}
+          {blocked.map((b) => (
+            <div
+              key={b.code}
+              style={{
+                background: '#fef3c7',
+                border: '1px solid #fcd34d',
+                borderRadius: 6,
+                padding: '4px 6px',
+                color: '#92400e',
+                fontSize: 10,
+                lineHeight: 1.5,
+              }}
+            >
+              <b>{b.name || b.code}</b> 未运行：缺少 {b.missingCapabilities.map(capabilityLabel).join('、')}。
+              该技能的分析器本轮没有执行，其结论不应被视为「已检查」。
             </div>
           ))}
         </div>

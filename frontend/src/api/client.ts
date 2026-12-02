@@ -86,6 +86,14 @@ export interface ActivatedSkill {
   reasons?: string[]
 }
 
+/** 数据门禁剔除的技能：本轮未执行，需要向用户说明缺哪类数据 */
+export interface BlockedSkill {
+  code: string
+  name?: string
+  missingCapabilities: string[]
+  toolCodes?: string[]
+}
+
 export interface ChatStreamEvent {
   type:
     | 'meta'
@@ -105,6 +113,7 @@ export interface ChatStreamEvent {
   provider?: string
   resolution?: string
   skills?: ActivatedSkill[]
+  blocked?: BlockedSkill[]
   text?: string
   message?: string
   /** 错误分类（no_model / auth / rate / network …） */
@@ -119,6 +128,12 @@ export interface ChatStreamEvent {
   preview?: string
   /** 工具执行结果（tool_result） */
   result?: unknown
+  /** 写操作审批提案（tool_confirmation_required） */
+  proposalId?: string
+  operationId?: string
+  expiresAt?: string
+  document?: { kind?: string; name?: string }
+  risk?: string
 }
 
 export async function streamChat(

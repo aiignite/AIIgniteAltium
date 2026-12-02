@@ -184,17 +184,22 @@ describe('WorkbenchPage advanced Altium interactions', () => {
     setupApi()
   })
 
-  it('confirms a write command with an idempotency key and can undo it', async () => {
+  it('approves an immutable proposal and executes it with an idempotency key, then undoes it', async () => {
     streamChat.mockImplementation(async (_body, onEvent: (e: ChatStreamEvent) => void) => {
       onEvent({ type: 'meta', conversationId: 'conv-write' })
       onEvent({
         type: 'tool_confirmation_required',
         tool: 'altium_move_component',
         params: { designator: 'U1', x: 10, y: 20 },
+        preview: '将元件 U1 移动到 (10mils, 20mils)',
       })
       onEvent({ type: 'done' })
     })
-    api.post.mockResolvedValueOnce({ ok: true, auditId: 'a1' }).mockResolvedValueOnce({ ok: true })
+    api.post
+      .mockResolvedValueOnce({ proposalId: 'p1' })
+      .mockResolvedValueOnce({ status: 'approved' })
+      .mockResolvedValueOnce({ ok: true, auditId: 'a1', verificationState: 'verified' })
+      .mockResolvedValueOnce({ ok: true })
     render(<WorkbenchPage />, { route: '/?connectionId=c1' })
     await waitFor(() =>
       expect((screen.getByRole('combobox', { name: '设计来源' }) as HTMLInputElement).value).toBe(
@@ -203,17 +208,16 @@ describe('WorkbenchPage advanced Altium interactions', () => {
     )
     await sendMessage('把 U1 移到 (10,20)')
     await userEvent.click(await screen.findByRole('button', { name: '确认执行' }))
-    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1))
-    const [path, body] = api.post.mock.calls[0]
-    expect(path).toBe('/altium/connections/c1/command')
-    expect(body.name).toBe('altium_move_component')
-    expect(body.params.confirmed).toBe(true)
-    expect(typeof body.params.requestId).toBe('string')
-    expect((body.params.requestId as string).length).toBeGreaterThan(10)
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(3))
+    const [createPath, createBody] = api.post.mock.calls[0]
+    expect(createPath).toBe('/altium/connections/c1/proposals')
+    expect(createBody.name).toBe('altium_move_component')
+    expect(api.post.mock.calls[1][0]).toBe('/altium/connections/c1/proposals/p1/approve')
+    expect(api.post.mock.calls[2][0]).toBe('/altium/connections/c1/proposals/p1/execute')
 
     await userEvent.click(await screen.findByRole('button', { name: '撤销这次修改' }))
-    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(2))
-    expect(api.post.mock.calls[1][0]).toBe('/altium/connections/c1/commands/audit/a1/undo')
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(4))
+    expect(api.post.mock.calls[3][0]).toBe('/altium/connections/c1/commands/audit/a1/undo')
     expect(await screen.findByText('已撤销，设计已恢复到执行前状态')).toBeTruthy()
   })
 

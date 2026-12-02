@@ -1,0 +1,22 @@
+{
+  "schema": "aidrive.snapshot.v1",
+  "project": { "name": "insufficient_data_board" },
+  "stats": {},
+  "warnings": [],
+  "completeness": "unsupported",
+  "missingFields": ["components", "nets", "bom", "pcbs"],
+  "expected_insufficient": [
+    "duplicate_designator",
+    "missing_footprint",
+    "missing_value",
+    "bom_missing_row",
+    "bom_orphan_row",
+    "single_terminal_net",
+    "net_auto_named",
+    "dnp_bom_rows",
+    "board_outline_missing",
+    "board_outline_invalid",
+    "board_outline_off_origin"
+  ],
+  "expected_not_applicable": []
+}

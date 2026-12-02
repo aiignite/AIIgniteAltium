@@ -10,5 +10,17 @@ from app.models.ai import (  # noqa: F401,E402
     Conversation,
     Message,
 )
-from app.models.files import ParseJob, ReviewRun, SnapshotVersion, UploadedProject  # noqa: F401,E402
-from app.models.altium import AltiumCommandAudit, ConnectionGrant, GatewayConnection  # noqa: F401,E402
+from app.models.files import (  # noqa: F401,E402
+    NativeReport,
+    ParseJob,
+    ReviewExemption,
+    ReviewRun,
+    SnapshotVersion,
+    UploadedProject,
+)
+from app.models.altium import (  # noqa: F401,E402
+    AltiumChangeProposal,
+    AltiumCommandAudit,
+    ConnectionGrant,
+    GatewayConnection,
+)

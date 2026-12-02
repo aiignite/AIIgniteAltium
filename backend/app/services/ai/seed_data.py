@@ -17,19 +17,95 @@ SEED_SKILLS: list[dict] = [
     {
         "code": "schematic-review",
         "name": "原理图审查",
-        "description": "原理图级审查：位号/封装/值完整性、可疑连接、电源结构",
+        "description": "原理图级审查：BOM/连接一致性、位号/封装/值完整性、证据不足项清单",
         "category": "engineering",
         "icon": "clipboard",
         "keywords": ["原理图", "审查", "检查", "位号", "封装", "单端网络", "sch", "schematic"],
         "prompt_template": (
-            "当前任务：原理图审查。请逐项检查并输出结构化清单（严重度：高/中/低）：\n"
-            "1) 元件问题：缺封装、缺值/Comment、位号可疑（重复、空、跳号异常）；\n"
-            "2) 网络问题：单端网络（只有一个连接点的网络）、命名可疑网络（如 N001 这类自动命名）；\n"
-            "3) 电源结构：列出电源相关网络（VCC/GND/…）及其连接数量是否合理；\n"
-            "4) 结论与建议。仅基于上下文数据，不要臆造。"
+            "当前任务：原理图审查。必须先调用 get_review_findings 或 get_design_capabilities，"
+            "基于确定性分析器结果输出，不得自行编造测量值。\n"
+            "1) 先报告运行状态：completed / partial / blocked；partial/blocked 时必须列出缺失数据，"
+            "并明确说明「本次不能得出无问题结论」；\n"
+            "2) 按规则类别分组：确定性检查、启发式提示、资料建议，不要混成统一结论；\n"
+            "3) 每条引用 findingId、规则 ID/版本、对象引用与证据；区分 error/warning/info；\n"
+            "4) 对 insufficient_data 的规则只说明缺少什么数据以及如何在 Altium 中补齐，不判定通过；\n"
+            "5) 结论与建议。仅基于工具返回数据，不要臆造。"
         ),
+        "tool_codes": [
+            "find_components", "get_component", "find_nets", "get_net",
+            "get_bom_rows", "get_review_findings", "get_design_capabilities",
+        ],
+        "analyzer_ids": ["connectivity_consistency_v1", "bom_consistency_v1", "parse_integrity_v1"],
+        "version": "2.0.0",
+        "contract_version": 1,
+        "requires_capabilities": ["component_attributes", "compiled_connectivity", "bom_rows"],
+        "requires_freshness": "pinned_snapshot",
+        "output_schema": "design_review_v1",
+        "risk_class": "read_only",
+        "on_missing_data": "report_insufficient_data",
+        "eval_set": "review_schematic_v1",
         "sort_order": 10,
         "priority": 80,
+    },
+    {
+        "code": "bom-consistency",
+        "name": "BOM 一致性审查",
+        "description": "位号覆盖、重复、缺值/封装、DNP 与 BOM 行一致性证据化审查",
+        "category": "engineering",
+        "icon": "chart",
+        "keywords": ["bom", "一致性", "位号", "缺封装", "缺值", "dnp", "物料"],
+        "prompt_template": (
+            "当前任务：BOM 一致性审查。先调用 get_review_findings(analyzers='bom_consistency_v1')"
+            "与 get_bom_rows，不得臆造料号、价格或供货状态。\n"
+            "1) 说明快照版本与 BOM 数据完整性；\n"
+            "2) 输出位号覆盖差异、重复位号、缺值/缺封装、DNP 待确认项；\n"
+            "3) 每项引用规则 ID、findingId 与对象引用；\n"
+            "4) 数据不足时报告 insufficient_data，不输出「BOM 无问题」；\n"
+            "5) 给出待补参数清单与整改顺序。"
+        ),
+        "tool_codes": ["get_bom_rows", "find_components", "get_component",
+                       "get_review_findings", "get_design_capabilities"],
+        "analyzer_ids": ["bom_consistency_v1", "parse_integrity_v1"],
+        "version": "1.0.0",
+        "contract_version": 1,
+        "requires_capabilities": ["component_attributes", "bom_rows"],
+        "requires_freshness": "pinned_snapshot",
+        "output_schema": "design_review_v1",
+        "risk_class": "read_only",
+        "on_missing_data": "report_insufficient_data",
+        "eval_set": "review_bom_v1",
+        "sort_order": 15,
+        "priority": 75,
+    },
+    {
+        "code": "layout-assist",
+        "name": "局部布局辅助",
+        "description": "基于 PCB 元件位姿回答局部距离/邻件问题；不生成未经约束求解的布局结论",
+        "category": "engineering",
+        "icon": "circuit",
+        "keywords": ["布局", "距离", "附近", "位置", "坐标", "元件间距", "layout", "placement"],
+        "prompt_template": (
+            "当前任务：局部布局辅助。先调用 get_design_capabilities 与 get_pcb_placements，"
+            "确认快照具备 component_placements 且理解 unitsVerified=false。\n"
+            "1) 只能引用工具返回的位号/坐标/旋转/层，不得凭记忆或推测补全；\n"
+            "2) 元件中心距离是布局启发式，必须说明它不代表焊盘间距、爬电距离或电气结论；\n"
+            "3) 用户要求移动/旋转时必须让用户给出明确坐标或角度；不得让模型猜测几何位置；\n"
+            "4) 任何写操作仍需走提案审批与写后回读，不由本技能直接执行；\n"
+            "5) 数据不足时报告证据不足，并说明需要重新解析含 PCB 元件的工程。"
+        ),
+        "tool_codes": ["get_design_capabilities", "get_pcb_placements",
+                       "distance_between_components", "find_components_near", "get_component"],
+        "analyzer_ids": [],
+        "version": "1.0.0",
+        "contract_version": 1,
+        "requires_capabilities": ["component_placements"],
+        "requires_freshness": "pinned_snapshot",
+        "output_schema": "layout_reference_v1",
+        "risk_class": "read_only",
+        "on_missing_data": "report_insufficient_data",
+        "eval_set": "layout_local_reference_v1",
+        "sort_order": 25,
+        "priority": 65,
     },
     {
         "code": "pcb-review",
@@ -47,6 +123,36 @@ SEED_SKILLS: list[dict] = [
             "4) 结论。"
         ),
         "sort_order": 20,
+        "priority": 70,
+    },
+    {
+        "code": "version-impact-analysis",
+        "name": "版本变更影响分析",
+        "description": "比较两个明确快照版本，列出元件/网络/BOM/板框变化与需复查范围",
+        "category": "engineering",
+        "icon": "chart",
+        "keywords": ["版本", "变更", "差异", "影响", "对比", "diff", "version", "impact"],
+        "prompt_template": (
+            "当前任务：版本变更影响分析。必须先要求或确认 baseVersion 与 targetVersion 两个明确版本，"
+            "不得用『最新版本』代替；调用 get_version_diff 后：\n"
+            "1) 先说明两个版本号与快照标识；\n"
+            "2) 按元件/网络/BOM/板框分组说明新增、删除、字段变化及受影响对象；\n"
+            "3) 提炼可能的变更意图与需要复查的范围；\n"
+            "4) 差异被截断时明确说明，并用精确查询工具补明细；\n"
+            "5) 不把差异解读为正确性结论，也不臆造未返回的对象。"
+        ),
+        "tool_codes": ["get_version_diff", "find_components", "get_component", "get_net",
+                       "get_review_findings", "get_design_capabilities"],
+        "analyzer_ids": ["version_diff_impact_v1"],
+        "version": "1.0.0",
+        "contract_version": 1,
+        "requires_capabilities": ["version_history"],
+        "requires_freshness": "pinned_snapshot",
+        "output_schema": "version_impact_v1",
+        "risk_class": "read_only",
+        "on_missing_data": "report_insufficient_data",
+        "eval_set": "version_impact_v1",
+        "sort_order": 35,
         "priority": 70,
     },
     {
@@ -130,6 +236,43 @@ SEED_ASSISTANTS: list[dict] = [
 ]
 
 
+CONTRACT_FIELDS = (
+    "tool_codes", "analyzer_ids", "version", "requires_capabilities",
+    "output_schema", "risk_class", "on_missing_data", "eval_set",
+)
+
+
+async def backfill_skill_contracts(db) -> int:
+    """把既有系统技能显式迁移到任务契约（不覆盖用户改过的提示词）。
+
+    旧语义：``tool_codes`` 为空 = 不限制工具。新契约：为空 = 无额外授权。
+    为避免静默改变用户配置，这里只补齐从未设置过的契约字段，并在 extra_config
+    留下迁移标记；用户已配置的 tool_codes 保持原样，由契约取交集继续收紧。
+    """
+    from sqlalchemy import select
+
+    specs = {s["code"]: s for s in SEED_SKILLS if s.get("contract_version")}
+    if not specs:
+        return 0
+    rows = await db.execute(select(AISkill).where(AISkill.code.in_(specs), AISkill.is_system.is_(True)))
+    migrated = 0
+    for skill in rows.scalars():
+        if skill.contract_version:
+            continue
+        spec = specs[skill.code]
+        for field in CONTRACT_FIELDS:
+            current = getattr(skill, field, None)
+            if current in (None, "", []) or field == "version":
+                setattr(skill, field, spec.get(field))
+        skill.contract_version = 1
+        skill.extra_config = {**(skill.extra_config or {}), "contractMigratedFrom": "legacy",
+                              "contractMigratedTo": spec.get("version")}
+        migrated += 1
+    if migrated:
+        await db.commit()
+    return migrated
+
+
 async def seed_skills_and_assistants(db) -> None:
     """幂等补种：按 code/name 判断是否已存在，存在则跳过（不覆盖用户修改）。"""
     from sqlalchemy import select
@@ -151,6 +294,7 @@ async def seed_skills_and_assistants(db) -> None:
         payload = {k: v for k, v in spec.items() if k != "code"}
         db.add(AIAssistant(is_system=True, enabled=True, **payload))
     await db.commit()
+    await backfill_skill_contracts(db)
 
 
 def _preset_to_model(preset: dict, sort_order: int) -> dict:

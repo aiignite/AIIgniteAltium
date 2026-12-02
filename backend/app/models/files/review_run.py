@@ -21,3 +21,6 @@ class ReviewRun(UUIDPkMixin, TimestampMixin, Base):
     ruleset_version: Mapped[str] = mapped_column(String(20), nullable=False)
     counts: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     findings: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    # 规则运行状态、能力与缺失数据：区分「未发现问题」和「没有检查」
+    summary: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    data_source: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)

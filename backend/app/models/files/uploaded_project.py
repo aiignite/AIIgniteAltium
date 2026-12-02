@@ -24,4 +24,6 @@ class UploadedProject(UUIDPkMixin, TimestampMixin, SoftDeleteMixin, Base):
     parse_duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     # 当前快照版本（0 表示尚未解析成功）；历史版本存于 fls_snapshots
     current_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # 审查规则配置：启用/禁用、严重级别覆盖与阈值（规则算法仍在受审查的 Python 实现中）
+    review_config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     remark: Mapped[str] = mapped_column(String(500), default="", nullable=False)

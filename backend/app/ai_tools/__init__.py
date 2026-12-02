@@ -207,7 +207,10 @@ async def get_live_design_summary(**_ignored: Any) -> dict[str, Any]:
         summary = await client.live_summary()
     except GatewayError as exc:
         return {"success": False, "error": str(exc)}
-    return {**summary, "success": bool(summary.get("ok"))}
+    from app.services.files.contracts import live_contract
+
+    return {**summary, "success": bool(summary.get("ok")),
+            "source": live_contract(summary, connection_id=str(context.connection_id))}
 
 
 async def sync_gateway_tools(context: ToolContext | None = None) -> int:

@@ -59,3 +59,18 @@ def test_summarize_counts_match_findings():
     assert sum(counts.values()) == len(findings)
     for level in counts:
         assert counts[level] == sum(1 for f in findings if f["severity"] == level)
+
+
+def test_insufficient_data_board_never_reports_pass():
+    """缺数据板：必需数据缺失时运行状态必须 partial/blocked，规则状态为 insufficient_data。"""
+    from app.services.files.review import run_review
+
+    board = _load("insufficient_data_board.json")
+    result = run_review(board, snapshot_id="fixture:insufficient:v1")
+    assert result["status"] in ("partial", "blocked")
+    statuses = {run["ruleId"]: run["status"] for run in result["ruleRuns"]}
+    for rule in board["expected_insufficient"]:
+        assert statuses[rule] == "insufficient_data", f"{rule} 应报告证据不足，实际 {statuses[rule]}"
+    # 解析告警规则不需要数据，仍可执行
+    assert statuses["parse_warnings"] == "pass"
+    assert not result["findings"]
